@@ -208,6 +208,55 @@ impl IntoResponse for AppError {
     }
 }
 
+/// JSON extractor that converts Axum [`axum::extract::rejection::JsonRejection`] into the
+/// unified `{"error": ...}` [`AppError`] envelope (`400 Bad Request`).
+#[derive(Debug)]
+pub struct AppJson<T>(pub T);
+
+impl<S, T> axum::extract::FromRequest<S> for AppJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(AppError::bad_request(
+                "INVALID_PAYLOAD",
+                rejection.body_text(),
+            )),
+        }
+    }
+}
+
+/// Path extractor that converts Axum [`axum::extract::rejection::PathRejection`] into the
+/// unified `{"error": ...}` [`AppError`] envelope (`400 Bad Request`).
+#[derive(Debug)]
+pub struct AppPath<T>(pub T);
+
+impl<S, T> axum::extract::FromRequestParts<S> for AppPath<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match axum::extract::Path::<T>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(value)) => Ok(Self(value)),
+            Err(rejection) => Err(AppError::bad_request(
+                "INVALID_PATH_PARAM",
+                rejection.body_text(),
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

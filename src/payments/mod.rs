@@ -365,17 +365,30 @@ async fn handle_webhook(
     let response = match event.event_type.as_str() {
         "payment.succeeded" => process_payment_succeeded(&state, tx, &event).await?,
         "payment.failed" => {
-            sqlx::query(
-                "UPDATE orders SET payment_status = 'FAILED' \
-                 WHERE id = $1 AND payment_status = 'PENDING'",
-            )
-            .bind(event.data.order_id)
-            .execute(&mut *tx)
-            .await?;
+            let existing: Option<(String,)> =
+                sqlx::query_as("SELECT payment_status FROM orders WHERE id = $1 FOR UPDATE")
+                    .bind(event.data.order_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+
+            let Some((payment_status,)) = existing else {
+                return Err(AppError::not_found("Order not found for payment webhook"));
+            };
+
+            if payment_status == "PENDING" {
+                sqlx::query(
+                    "UPDATE orders SET payment_status = 'FAILED' \
+                     WHERE id = $1 AND payment_status = 'PENDING'",
+                )
+                .bind(event.data.order_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             tracing::warn!(
                 event_id = %event.id,
                 order_id = %event.data.order_id,
+                payment_status = %payment_status,
                 "payment.failed recorded"
             );
             WebhookResponse {

@@ -16,6 +16,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         spawn_runtime_metrics_collector(config.metrics_log_interval_secs, shutdown.clone());
 
     let state = connect_state(Arc::clone(&config)).await?;
+    let dispatch_flusher_task = tomato::orders::spawn_dispatch_outbox_flusher(
+        state.db.clone(),
+        state.redis.clone(),
+        shutdown.clone(),
+    );
     let bind_addr = config.bind_addr();
     let app = build_router(state);
 
@@ -40,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
 
+    let _ = dispatch_flusher_task.await;
     let _ = metrics_task.await;
     telemetry_guard.shutdown();
 

@@ -4,18 +4,19 @@ pub mod models;
 pub mod state_machine;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{AuthUser, Role};
-use crate::error::AppError;
+use crate::error::{AppError, AppJson, AppPath};
 use crate::eval::GeoPoint;
 use crate::orders::models::{
     CreateOrderRequest, MAX_IDEMPOTENCY_KEY_LEN, OrderResponse, OrderRow, UpdateOrderStatusRequest,
@@ -76,7 +77,7 @@ pub async fn publish_tracking_event(redis: &redis::aio::ConnectionManager, order
     }
 }
 
-async fn enqueue_dispatch_stream(redis: &redis::aio::ConnectionManager, order_id: Uuid) {
+async fn enqueue_dispatch_stream(redis: &redis::aio::ConnectionManager, order_id: Uuid) -> bool {
     let mut conn = redis.clone();
     if let Err(err) = redis::cmd("XADD")
         .arg("dispatch:stream")
@@ -86,8 +87,94 @@ async fn enqueue_dispatch_stream(redis: &redis::aio::ConnectionManager, order_id
         .query_async::<String>(&mut conn)
         .await
     {
-        tracing::error!(order_id = %order_id, error = %err, "failed to enqueue order onto dispatch:stream");
+        tracing::error!(order_id = %order_id, error = %err, "failed to enqueue order onto dispatch:stream; intent retained in order_events for retry");
+        return false;
     }
+    true
+}
+
+async fn mark_dispatch_enqueued(db: &PgPool, event_id: i64) {
+    if let Err(err) = sqlx::query(
+        "UPDATE order_events \
+         SET metadata = jsonb_set(metadata, '{dispatch_enqueue_pending}', 'false'::jsonb) \
+         WHERE id = $1",
+    )
+    .bind(event_id)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(event_id, error = %err, "failed to clear dispatch_enqueue_pending flag");
+    }
+}
+
+/// Retries durable `dispatch_enqueue_pending` intents persisted when `READY` committed while
+/// Redis `XADD` was unavailable. Clears stale intents for orders that are no longer `READY` and
+/// unassigned.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if querying PostgreSQL fails.
+pub async fn flush_pending_dispatch_enqueues(
+    db: &PgPool,
+    redis: &redis::aio::ConnectionManager,
+) -> Result<usize, AppError> {
+    let pending: Vec<(i64, Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT e.id, e.order_id, o.status, o.rider_id \
+         FROM order_events e \
+         JOIN orders o ON o.id = e.order_id \
+         WHERE e.to_status = 'READY' \
+           AND e.metadata->>'dispatch_enqueue_pending' = 'true' \
+         ORDER BY e.id ASC \
+         LIMIT 100",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut flushed = 0usize;
+    for (event_id, order_id, status, rider_id) in pending {
+        if status != "READY" || rider_id.is_some() {
+            mark_dispatch_enqueued(db, event_id).await;
+            continue;
+        }
+        if enqueue_dispatch_stream(redis, order_id).await {
+            mark_dispatch_enqueued(db, event_id).await;
+            flushed += 1;
+        }
+    }
+
+    Ok(flushed)
+}
+
+/// Spawns a background task that periodically retries persisted `dispatch_enqueue_pending` intents.
+#[must_use]
+pub fn spawn_dispatch_outbox_flusher(
+    db: PgPool,
+    redis: redis::aio::ConnectionManager,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    tracing::debug!("dispatch outbox flusher stopped");
+                    break;
+                }
+                _ = tick.tick() => {
+                    match flush_pending_dispatch_enqueues(&db, &redis).await {
+                        Ok(n) if n > 0 => {
+                            tracing::info!(flushed = n, "retried pending dispatch stream enqueues");
+                        },
+                        Ok(_) => {},
+                        Err(err) => {
+                            tracing::warn!(error = %err, "dispatch outbox flush cycle failed");
+                        },
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn remove_rider_active_order(
@@ -185,6 +272,15 @@ async fn claim_idempotency_or_insert(
     post,
     path = "/api/orders",
     tag = "orders",
+    params(
+        (
+            "Idempotency-Key" = String,
+            Header,
+            description = "Unique idempotency key per actor (1..=256 characters)",
+            min_length = 1,
+            max_length = 256
+        )
+    ),
     request_body = CreateOrderRequest,
     responses(
         (status = 201, description = "Order created (or replayed)", body = OrderResponse),
@@ -199,7 +295,7 @@ async fn create_order(
     State(state): State<AppState>,
     user: AuthUser,
     headers: HeaderMap,
-    Json(req): Json<CreateOrderRequest>,
+    AppJson(req): AppJson<CreateOrderRequest>,
 ) -> Result<Response, AppError> {
     user.require_roles(&[Role::Customer, Role::Admin])?;
     let idempotency_key = extract_idempotency_key(&headers)?.to_owned();
@@ -299,6 +395,7 @@ async fn create_order(
     params(("id" = Uuid, Path, description = "Order UUID")),
     responses(
         (status = 200, description = "Order details", body = OrderResponse),
+        (status = 400, description = "Invalid order UUID", body = crate::error::ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = crate::error::ErrorEnvelope),
         (status = 403, description = "Forbidden", body = crate::error::ErrorEnvelope),
         (status = 404, description = "Order not found", body = crate::error::ErrorEnvelope)
@@ -307,7 +404,7 @@ async fn create_order(
 async fn get_order(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(id): Path<Uuid>,
+    AppPath(id): AppPath<Uuid>,
 ) -> Result<Json<OrderResponse>, AppError> {
     let row: Option<OrderRow> = sqlx::query_as(
         "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
@@ -328,16 +425,19 @@ async fn get_order(
 }
 
 async fn apply_post_commit_effects(
+    db: &PgPool,
     redis: &redis::aio::ConnectionManager,
     order: &OrderResponse,
     release_rider: bool,
-    enqueue_dispatch: bool,
+    dispatch_event_id: Option<i64>,
 ) {
     if release_rider && let Some(rider_id) = order.rider_id {
         remove_rider_active_order(redis, rider_id, order.id).await;
     }
-    if enqueue_dispatch {
-        enqueue_dispatch_stream(redis, order.id).await;
+    if let Some(event_id) = dispatch_event_id
+        && enqueue_dispatch_stream(redis, order.id).await
+    {
+        mark_dispatch_enqueued(db, event_id).await;
     }
     publish_tracking_event(redis, order).await;
 }
@@ -352,6 +452,7 @@ async fn apply_post_commit_effects(
     request_body = UpdateOrderStatusRequest,
     responses(
         (status = 200, description = "Order status updated", body = OrderResponse),
+        (status = 400, description = "Invalid order UUID or payload", body = crate::error::ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = crate::error::ErrorEnvelope),
         (status = 403, description = "Forbidden", body = crate::error::ErrorEnvelope),
         (status = 404, description = "Order not found", body = crate::error::ErrorEnvelope),
@@ -362,8 +463,8 @@ async fn apply_post_commit_effects(
 async fn update_order_status(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateOrderStatusRequest>,
+    AppPath(id): AppPath<Uuid>,
+    AppJson(req): AppJson<UpdateOrderStatusRequest>,
 ) -> Result<Json<OrderResponse>, AppError> {
     let mut tx = state.db.begin().await?;
 
@@ -464,17 +565,24 @@ async fn update_order_status(
         .await?;
     }
 
-    sqlx::query(
+    let event_metadata = if enqueue_dispatch {
+        json!({ "dispatch_enqueue_pending": true })
+    } else {
+        json!({})
+    };
+
+    let event_id: i64 = sqlx::query_scalar(
         "INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         RETURNING id",
     )
     .bind(id)
     .bind(current.as_str())
     .bind(req.status.as_str())
     .bind(user.id)
     .bind(user.role.as_str())
-    .bind(json!({}))
-    .execute(&mut *tx)
+    .bind(event_metadata)
+    .fetch_one(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -489,7 +597,15 @@ async fn update_order_status(
         "order status updated"
     );
 
-    apply_post_commit_effects(&state.redis, &order, release_rider, enqueue_dispatch).await;
+    let dispatch_event_id = enqueue_dispatch.then_some(event_id);
+    apply_post_commit_effects(
+        &state.db,
+        &state.redis,
+        &order,
+        release_rider,
+        dispatch_event_id,
+    )
+    .await;
 
     Ok(Json(order))
 }

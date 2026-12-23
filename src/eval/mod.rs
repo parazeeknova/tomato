@@ -151,12 +151,18 @@ pub fn validate_request(req: &SeedActorsRequest) -> Result<i32, AppError> {
 
 /// Applies a polar offset `(distance_m, bearing_rad)` around `center`.
 ///
-/// Clamps latitude to `[-90, 90]` and wraps longitude into `[-180, 180]` so Postgres `CHECK`
-/// constraints and Redis `GEOADD` bounds can never fail—even at poles or the antimeridian.
+/// Reflects outward latitude steps inward near `±REDIS_MAX_LAT` so the requested displacement
+/// is preserved while staying strictly inside Redis `GEOADD` and PostgreSQL `CHECK` bounds.
+/// Wraps longitude into `[-180, 180]` across the antimeridian.
 #[must_use]
 pub fn jitter_coordinate(center: GeoPoint, distance_m: f64, bearing_rad: f64) -> GeoPoint {
-    let delta_lat = (distance_m * bearing_rad.cos()) / METERS_PER_DEG_LAT;
-    let lat = (center.lat + delta_lat).clamp(-REDIS_MAX_LAT, REDIS_MAX_LAT);
+    let raw_delta_lat = (distance_m * bearing_rad.cos()) / METERS_PER_DEG_LAT;
+    let candidate_lat = center.lat + raw_delta_lat;
+    let lat = if (-REDIS_MAX_LAT..=REDIS_MAX_LAT).contains(&candidate_lat) {
+        candidate_lat
+    } else {
+        (center.lat - raw_delta_lat).clamp(-REDIS_MAX_LAT, REDIS_MAX_LAT)
+    };
 
     // Guard cos(lat) near ±90° to prevent division by zero / Inf / NaN.
     let cos_lat = center.lat.to_radians().cos().abs().max(1e-6);
@@ -233,6 +239,39 @@ async fn seed_riders_redis(
     Ok(())
 }
 
+async fn compensate_failed_seed(
+    db: &sqlx::PgPool,
+    redis: &redis::aio::ConnectionManager,
+    user_ids: &[Uuid],
+    rider_ids: &[Uuid],
+) {
+    if !rider_ids.is_empty() {
+        let mut pipe = redis::pipe();
+        for id in rider_ids {
+            let member = id.to_string();
+            pipe.cmd("ZREM").arg("riders:geo").arg(&member).ignore();
+            pipe.cmd("ZREM")
+                .arg("riders:heartbeat")
+                .arg(&member)
+                .ignore();
+            pipe.cmd("DEL").arg(format!("rider:meta:{member}")).ignore();
+        }
+        let mut conn = redis.clone();
+        if let Err(err) = pipe.query_async::<()>(&mut conn).await {
+            tracing::warn!(error = %err, "failed to clean up partial Redis keys after eval seed error");
+        }
+    }
+
+    if !user_ids.is_empty()
+        && let Err(err) = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(user_ids)
+            .execute(db)
+            .await
+    {
+        tracing::error!(error = %err, "failed to roll back committed eval actors after Redis error");
+    }
+}
+
 /// Seeds riders, restaurants, and customers with JWTs near `{lat, lng}`.
 ///
 /// Returns `404 NOT_FOUND` unless `ENABLE_EVAL_HOOKS=true`.
@@ -249,11 +288,15 @@ async fn seed_riders_redis(
 )]
 async fn seed_actors(
     State(state): State<AppState>,
-    Json(req): Json<SeedActorsRequest>,
+    body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<SeedActorsResponse>), AppError> {
+    // Gate on the feature flag BEFORE parsing the JSON body so disabled hooks always return 404.
     if !state.config.enable_eval_hooks {
         return Err(AppError::not_found("Eval hooks are disabled"));
     }
+
+    let req: SeedActorsRequest = serde_json::from_slice(&body)
+        .map_err(|err| AppError::bad_request("INVALID_PAYLOAD", format!("Invalid JSON: {err}")))?;
 
     let capacity = validate_request(&req)?;
     let jwt_secret = &state.config.jwt_secret;
@@ -322,7 +365,17 @@ async fn seed_actors(
     }
 
     tx.commit().await?;
-    seed_riders_redis(&state.redis, &rider_geo_entries).await?;
+    if let Err(err) = seed_riders_redis(&state.redis, &rider_geo_entries).await {
+        let user_ids: Vec<Uuid> = restaurants
+            .iter()
+            .map(|r| r.id)
+            .chain(riders.iter().map(|r| r.id))
+            .chain(customers.iter().map(|c| c.id))
+            .collect();
+        let rider_ids: Vec<Uuid> = riders.iter().map(|r| r.id).collect();
+        compensate_failed_seed(&state.db, &state.redis, &user_ids, &rider_ids).await;
+        return Err(err);
+    }
 
     Ok((
         StatusCode::OK,
@@ -401,6 +454,23 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn jitter_reflects_inward_at_latitude_limits_preserving_displacement() {
+        for (lat, bearing_rad) in [
+            (REDIS_MAX_LAT, 0.0_f64),
+            (-REDIS_MAX_LAT, std::f64::consts::PI),
+        ] {
+            let center = GeoPoint { lat, lng: 0.0 };
+            let moved = jitter_coordinate(center, 100.0, bearing_rad);
+            assert!((-REDIS_MAX_LAT..=REDIS_MAX_LAT).contains(&moved.lat));
+            let moved_m = (moved.lat - center.lat).abs() * METERS_PER_DEG_LAT;
+            assert!(
+                (moved_m - 100.0).abs() < 1e-3,
+                "expected ~100m inward displacement at lat {lat}, got {moved_m}m"
+            );
+        }
     }
 
     proptest! {

@@ -222,8 +222,17 @@ pub fn compute_order_total(req: &CreateOrderRequest) -> Result<f64, AppError> {
         });
     }
 
-    // Round cleanly to 2 decimal places for consistent money representation.
-    Ok((total * 100.0).round() / 100.0)
+    // Round cleanly to 2 decimal places for consistent money representation, and guard overflow
+    // when scaling huge finite inputs like 1e307 by 100.0.
+    let rounded = (total * 100.0).round() / 100.0;
+    if !rounded.is_finite() {
+        return Err(AppError::BadRequest {
+            code: "VALIDATION_ERROR",
+            message: "order total exceeds maximum representable value".to_owned(),
+            details: json!({ "total": total.to_string() }),
+        });
+    }
+    Ok(rounded)
 }
 
 /// Validates an optional dropoff coordinate or derives a safe default near `pickup`.
@@ -337,6 +346,12 @@ mod tests {
                 restaurant_id: rest_id,
                 items: vec![],
                 total: Some(f64::NAN),
+                dropoff: None,
+            },
+            CreateOrderRequest {
+                restaurant_id: rest_id,
+                items: vec![],
+                total: Some(1e307),
                 dropoff: None,
             },
         ] {
