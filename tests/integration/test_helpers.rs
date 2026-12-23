@@ -118,6 +118,7 @@ impl TestContext {
             config: Arc::clone(&self.config),
             db: self.db.clone(),
             redis: self.redis.clone(),
+            tracking_hub: tomato::tracking::TrackingHub::new(),
         }
     }
 
@@ -129,6 +130,7 @@ impl TestContext {
             config: Arc::new(cfg),
             db: self.db.clone(),
             redis: self.redis.clone(),
+            tracking_hub: tomato::tracking::TrackingHub::new(),
         }
     }
 

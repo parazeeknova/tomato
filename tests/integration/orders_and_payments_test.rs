@@ -569,6 +569,7 @@ impl MatrixHandle {
             config: Arc::clone(&self.config),
             db: self.db.clone(),
             redis: self.redis.clone(),
+            tracking_hub: tomato::tracking::TrackingHub::new(),
         })
     }
 }
