@@ -126,7 +126,9 @@ pub struct HealthResponse {
     tags(
         (name = "system", description = "Health, metrics, and service metadata endpoints"),
         (name = "auth", description = "JWT identity and RBAC endpoints"),
-        (name = "eval", description = "Evaluation actor seeding hooks")
+        (name = "eval", description = "Evaluation actor seeding hooks"),
+        (name = "orders", description = "Order lifecycle, state machine, and PG19 idempotency"),
+        (name = "payments", description = "Signed payment webhooks and deduplication")
     )
 )]
 struct ApiDoc;
@@ -197,7 +199,7 @@ async fn metrics_endpoint() -> impl IntoResponse {
 }
 
 /// Builds the full Axum [`Router`] with OpenAPI JSON (`/openapi.json`), Scalar UI (`/docs`),
-/// Prometheus metrics (`/metrics`), auth & eval routes, and request timing/metrics middleware.
+/// Prometheus metrics (`/metrics`), auth/eval/orders/payments routes, and metrics middleware.
 pub fn build_router(state: AppState) -> Router {
     let _ = telemetry::init_prometheus_recorder();
 
@@ -205,6 +207,8 @@ pub fn build_router(state: AppState) -> Router {
         .routes(routes!(health))
         .merge(auth::router())
         .merge(eval::router())
+        .merge(orders::router())
+        .merge(payments::router())
         .split_for_parts();
 
     let openapi_json = api.clone();
