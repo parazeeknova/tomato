@@ -1,0 +1,218 @@
+[workspace]
+resolver = "3"
+members = [".", "tools/repo_hooks"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.103"
+license = "MIT"
+repository = "https://github.com/parazeeknova/tomato"
+publish = false
+
+[workspace.dependencies]
+# Core async runtime & HTTP / OpenAPI
+axum = { version = "0.8.9", features = ["macros"] }
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-stream = "0.1.19"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["cors", "request-id", "sensitive-headers", "timeout", "trace"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "decimal", "preserve_order", "uuid"] }
+utoipa-axum = "0.3.0"
+utoipa-scalar = { version = "0.4.0", features = ["axum"] }
+
+# Data stores (PostgreSQL 19 & Redis 8.6)
+sqlx = { version = "0.9.1", features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "rust_decimal",
+    "uuid",
+] }
+redis = { version = "1.8.5", features = [
+    "connection-manager",
+    "geospatial",
+    "script",
+    "streams",
+    "tokio-comp",
+] }
+
+# Types, serialization, validation & config
+chrono = { version = "0.4.46", features = ["serde"] }
+dotenvy = "0.15.7"
+rust_decimal = { version = "1.43.0", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.23"
+uuid = { version = "1.30.0", features = ["serde", "v4", "v7"] }
+validator = { version = "0.21.0", features = ["derive"] }
+
+# Auth & cryptography
+hex = "0.4.3"
+hmac = "0.13.0"
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
+sha2 = "0.11.3"
+subtle = "2.6.1"
+
+# Observability
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
+tracing = "0.1.45"
+tracing-opentelemetry = "0.34.0"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
+
+# HTTP client, concurrency helpers & CLI
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dashmap = "6.2.1"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+
+# Testing
+axum-test = "21.1.0"
+rstest = "0.29.1"
+testcontainers = "0.29.2"
+testcontainers-modules = { version = "0.16.0", features = ["postgres", "redis"] }
+
+# Hook tooling dependencies
+regex-lite = "0.1.9"
+toml_edit = "0.25.22"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+# Zero panics / stdout noise in production code paths (per AGENTS.md)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+indexing_slicing = "warn"
+missing_errors_doc = "warn"
+must_use_candidate = "warn"
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+large_futures = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+# Pragmatic exceptions for web servers & Cargo dependency trees
+module_name_repetitions = "allow"
+multiple_crate_versions = "allow"
+cargo_common_metadata = "allow"
+significant_drop_tightening = "allow"
+missing_panics_doc = "allow"
+redundant_pub_crate = "allow"
+
+[package]
+name = "tomato"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+default-run = "tomato_server"
+
+[lib]
+name = "tomato"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tomato_server"
+path = "src/main.rs"
+
+[[bin]]
+name = "simulate"
+path = "src/bin/simulate.rs"
+
+[features]
+default = []
+otel = [
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "dep:tracing-opentelemetry",
+]
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+dotenvy.workspace = true
+hex.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+rand.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+utoipa-scalar.workspace = true
+uuid.workspace = true
+validator.workspace = true
+
+[dev-dependencies]
+axum-test.workspace = true
+rstest.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true
+
+[profile.dev]
+# Faster compile & test loops with reasonable debug info
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+# Optimize dependencies in dev mode so Axum/SQLx/crypto run fast
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.test]
+debug = "line-tables-only"
+
+[lints]
+workspace = true
