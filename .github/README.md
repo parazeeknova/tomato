@@ -162,6 +162,60 @@ just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-s
 
 ---
 
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Benchmarks
+
+<p align="center">
+  <img src="./assets/tomato_benchmark.svg" alt="Tomato Live v0.2.6 Benchmark Matrix — 900 Orders, 46.2s Total Wall Time, Zero Errors" width="100%">
+</p>
+
+Measured on `--release` binaries (`tomato_server` `9.6M`, `simulate` `5.5M`) against `postgres:19-alpine` and `redis:8.6-alpine` across **3 back-to-back cycles** of `100` riders, `20` restaurants, `300` customers, and `300` orders (`900` orders total, `drop_rate=0.15`, `offer_timeout_ms=1500`).
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Run Comparison (`v0.2.5` vs `v0.2.6`)
+
+| Metric | `v0.2.5` (`5a5d349`) | `v0.2.6` (`6d38001`) | Delta |
+|---|---:|---:|---:|
+| **Run 1** (wall / dispatch `p50` / `p95`) | `12.13s` / `3,372ms` / `5,740ms` | `12.07s` / `2,145ms` / `4,590ms` | `-36%` `p50` |
+| **Run 2** (wall / dispatch `p50` / `p95`) | `15.36s` / `2,405ms` / `8,520ms` | `9.58s` / `2,917ms` / `5,755ms` | `-37.7%` wall |
+| **Run 3** (wall / dispatch `p50` / `p95`) | `60.46s` (`299/300`, `337` `429`s*) | `24.53s` / `2,054ms` / `6,380ms` | `0` fails |
+| **Total 900-Order Wall Time** | `87.95s` (`899/900`) | **`46.18s` (`900/900`)** | **`-47.5%`** |
+| **HTTP `4xx`/`5xx` / Server `ERROR` / `WARN`** | `337` `429`s / `0` / `0` | **`0` / `0` / `0`** (`17,030` reqs) | clean |
+| **Redis Used / Peak Memory** | `5.46M` / `5.98M` | **`3.16M` / `3.16M`** | **`-47.2%`** |
+| **Redis Clients / `PUBSUB NUMPAT`** | `4` / `1` | `4` / `1` (`timeouts=0`) | flat |
+| **Open FDs (Burst → Idle)** | `417–465` → `32` | `523` → **`45`** | drained |
+| **`/metrics` Exposition Size** | `12.8–16.5 KB` | `20.2 KB` flat (O(1) buckets) | bounded |
+| **`SIGTERM` Exit Code** | `0` | **`0`** | graceful |
+
+<sub>\* `v0.2.5` Run 3 self-throttled against the `300 req/min` actor limiter because the simulator polled offers every `200ms`; `v0.2.6` paces polls at `400ms` (`150 req/min`).</sub>
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Endpoint Latency Matrix (`v0.2.6`, Bucket-Interpolated)
+
+| Endpoint | `n` | Avg (ms) | `p50` (ms) | `p90` (ms) | `p99` (ms) | Status |
+|---|---:|---:|---:|---:|---:|---|
+| `GET /api/dispatch/surge` | `3` | `1.46` | `1.75` | `2.35` | `2.48` | `200` |
+| `GET /api/riders/{id}/offers` | `10,712` | `15.83` | `2.00` | `4.73` | `415.02` | `200` |
+| `POST /api/riders/{id}/location` | `900` | `5.23` | `4.72` | `9.35` | `21.93` | `200` |
+| `POST /api/support/ask` | `3` | `9.56` | `8.75` | `20.50` | `24.55` | `200` |
+| `POST /api/riders/{id}/offers/{offer_id}/accept` | `900` | `16.75` | `16.58` | `27.11` | `69.23` | `200` |
+| `POST /api/orders/{id}/status` | `2,700` | `185.41` | `18.59` | `653.02` | `2,128.44` | `200` |
+| `GET /api/orders/{id}/track` (SSE init) | `15` | `161.22` | `161.36` | `243.18` | `462.50` | `200` |
+| `POST /api/orders` *(300-way burst)* | `900` | `225.21` | `233.64` | `444.99` | `494.50` | `201` |
+| `POST /api/payments/webhook` *(300-way burst)* | `900` | `325.00` | `337.07` | `498.65` | `948.28` | `200` |
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> ACID Invariants & Resource Footprint (`900` Orders)
+
+| Check | Result | Resource / Runtime | Value |
+|---|---|---|---:|
+| `orders_total` / `delivered` | `900` / `900` | Idle `VmRSS` / `RssAnon` | `8.98 MB` / `2.77 MB` |
+| `double_accepted_offers` | **`0`** | After Run 1 / 2 / 3 `VmRSS` | `422.0` / `499.5` / `498.7 MB` |
+| `double_pending_offers` | **`0`** | `RssAnon` Run 2 → Run 3 | `492.5` → `491.8 MB` (flat) |
+| `capacity_violations` | **`0`** | Redis `rider:meta:*` / `rl:*` TTL | `86,376s` / `28s` |
+| `active_order_count_sum == assigned_incomplete` | **`0 == 0`** | Redis `dispatch:stream` / `timeouts` | `1,320` / `0` |
+| `expired_offers` re-dispatched / `support_classifications` | `320` / `3` | Threads | `5` |
+
+<sub>Fixed Prometheus buckets keep `/metrics` O(1) (`~20.2 KB`). Peak `RssAnon` plateaus flat under repeat 300-way bursts (glibc arena high-watermark, not a leak).</sub>
+
+---
+
 ## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Branching, CI & Container Publishing
 
 - **Workflow:** Develop on `dev` → open a Pull Request to `main` (direct pushes to `main` restricted by branch protection).
