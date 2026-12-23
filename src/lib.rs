@@ -15,7 +15,9 @@ pub mod tracking;
 
 use std::sync::Arc;
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::middleware::from_fn;
+use axum::response::IntoResponse;
 use axum::{Json, Router};
 use serde::Serialize;
 use tower_http::cors::CorsLayer;
@@ -27,6 +29,7 @@ use utoipa_axum::routes;
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::config::AppConfig;
+use crate::telemetry::{render_prometheus_metrics, track_http_metrics};
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone, Debug)]
@@ -54,7 +57,7 @@ pub struct HealthResponse {
         description = "High-concurrency order dispatch and live delivery tracking backend."
     ),
     tags(
-        (name = "system", description = "Health and service metadata endpoints")
+        (name = "system", description = "Health, metrics, and service metadata endpoints")
     )
 )]
 struct ApiDoc;
@@ -79,8 +82,24 @@ async fn health() -> (StatusCode, Json<HealthResponse>) {
     )
 }
 
-/// Builds the full Axum [`Router`] with OpenAPI JSON (`/openapi.json`) and Scalar UI (`/docs`).
+/// Exposes Prometheus-format runtime and HTTP metrics.
+async fn metrics_endpoint() -> impl IntoResponse {
+    let body = render_prometheus_metrics();
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
+/// Builds the full Axum [`Router`] with OpenAPI JSON (`/openapi.json`), Scalar UI (`/docs`),
+/// Prometheus metrics (`/metrics`), and request timing/metrics middleware.
 pub fn build_router(state: AppState) -> Router {
+    let _ = telemetry::init_prometheus_recorder();
+
     let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(health))
         .split_for_parts();
@@ -88,6 +107,7 @@ pub fn build_router(state: AppState) -> Router {
     let openapi_json = api.clone();
 
     router
+        .route("/metrics", axum::routing::get(metrics_endpoint))
         .route(
             "/openapi.json",
             axum::routing::get(move || {
@@ -96,6 +116,7 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .merge(Scalar::with_url("/docs", api))
+        .layer(from_fn(track_http_metrics))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::x_request_id())

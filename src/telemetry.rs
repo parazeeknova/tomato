@@ -1,25 +1,434 @@
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use axum::extract::{MatchedPath, Request};
+use axum::middleware::Next;
+use axum::response::Response;
+use metrics::{counter, gauge, histogram};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Initializes structured JSON tracing output to stdout.
-///
-/// When compiled with `--features otel` and `OTEL_EXPORTER_OTLP_ENDPOINT` is configured,
-/// an OpenTelemetry OTLP layer can be attached here in the observability phase.
-pub fn init_telemetry(otel_endpoint: Option<&str>) {
+use crate::config::{AppConfig, LogFormat};
+
+static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+/// Guard holding active OpenTelemetry providers so buffered telemetry flushes on shutdown.
+#[derive(Debug, Default)]
+pub struct TelemetryGuard {
+    #[cfg(feature = "otel")]
+    tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    #[cfg(feature = "otel")]
+    meter_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+}
+
+impl TelemetryGuard {
+    /// Gracefully flushes and shuts down any active OpenTelemetry exporters.
+    #[cfg_attr(not(feature = "otel"), allow(clippy::missing_const_for_fn))]
+    pub fn shutdown(self) {
+        #[cfg(feature = "otel")]
+        {
+            if let Some(provider) = self.tracer_provider
+                && let Err(err) = provider.shutdown()
+            {
+                tracing::warn!(error = %err, "failed to flush OpenTelemetry tracer provider");
+            }
+            if let Some(provider) = self.meter_provider
+                && let Err(err) = provider.shutdown()
+            {
+                tracing::warn!(error = %err, "failed to flush OpenTelemetry meter provider");
+            }
+        }
+    }
+}
+
+/// Initializes the global Prometheus recorder (idempotent across parallel tests).
+pub fn init_prometheus_recorder() -> Option<PrometheusHandle> {
+    if let Some(handle) = PROMETHEUS_HANDLE.get() {
+        return Some(handle.clone());
+    }
+
+    let handle = match PrometheusBuilder::new().install_recorder() {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::warn!(error = %err, "prometheus recorder already installed or failed to init");
+            return PROMETHEUS_HANDLE.get().cloned();
+        },
+    };
+
+    let _ = PROMETHEUS_HANDLE.set(handle.clone());
+    Some(handle)
+}
+
+/// Renders the latest Prometheus exposition text for `GET /metrics`.
+#[must_use]
+pub fn render_prometheus_metrics() -> String {
+    init_prometheus_recorder().map_or_else(
+        || "# metrics recorder unavailable\n".to_owned(),
+        |h| h.render(),
+    )
+}
+
+#[cfg(feature = "otel")]
+fn init_otel_providers(
+    service_name: &str,
+    endpoint: &str,
+) -> Result<
+    (
+        opentelemetry_sdk::trace::SdkTracerProvider,
+        opentelemetry_sdk::metrics::SdkMeterProvider,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    use opentelemetry::KeyValue;
+    use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig};
+    use opentelemetry_sdk::Resource;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+
+    let resource = Resource::builder()
+        .with_service_name(service_name.to_owned())
+        .with_attributes([KeyValue::new("service.version", env!("CARGO_PKG_VERSION"))])
+        .build();
+
+    let span_exporter = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()?;
+
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_batch_exporter(span_exporter)
+        .with_resource(resource.clone())
+        .build();
+
+    let metric_exporter = MetricExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()?;
+
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter)
+        .with_resource(resource)
+        .build();
+
+    opentelemetry::global::set_tracer_provider(tracer_provider.clone());
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+
+    Ok((tracer_provider, meter_provider))
+}
+
+/// Initializes structured tracing (colored pretty/compact logs in dev, JSON in prod),
+/// Prometheus metrics recorder, and optional OpenTelemetry OTLP traces & metrics.
+#[must_use]
+pub fn init_telemetry(config: &AppConfig) -> TelemetryGuard {
+    let _ = init_prometheus_recorder();
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,tomato=debug,tower_http=info"));
 
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .json()
-        .with_current_span(true)
-        .with_target(true);
+    #[cfg_attr(not(feature = "otel"), allow(unused_mut))]
+    let mut guard = TelemetryGuard::default();
 
-    let registry = tracing_subscriber::registry().with(filter).with(fmt_layer);
+    #[cfg(feature = "otel")]
+    let otel_layer = if let Some(endpoint) = config.otel_exporter_otlp_endpoint.as_deref() {
+        match init_otel_providers(&config.otel_service_name, endpoint) {
+            Ok((tracer_provider, meter_provider)) => {
+                use opentelemetry::trace::TracerProvider;
+                let tracer = tracer_provider.tracer(config.otel_service_name.clone());
+                guard.tracer_provider = Some(tracer_provider);
+                guard.meter_provider = Some(meter_provider);
+                Some(tracing_opentelemetry::layer().with_tracer(tracer))
+            },
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    otel_endpoint = %endpoint,
+                    "failed to initialize OpenTelemetry OTLP exporters; continuing with local logs"
+                );
+                None
+            },
+        }
+    } else {
+        None
+    };
 
-    if let Some(endpoint) = otel_endpoint {
-        tracing::info!(otel_endpoint = %endpoint, "otel endpoint configured");
+    #[cfg(not(feature = "otel"))]
+    if let Some(endpoint) = config.otel_exporter_otlp_endpoint.as_deref() {
+        tracing::info!(
+            otel_endpoint = %endpoint,
+            "OTEL_EXPORTER_OTLP_ENDPOINT set; rebuild with `--features otel` to enable OTLP export"
+        );
     }
 
-    let _ = registry.try_init();
+    let base = tracing_subscriber::registry().with(filter);
+
+    match config.log_format {
+        LogFormat::Pretty => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .pretty()
+                .with_ansi(true)
+                .with_target(true)
+                .with_file(true)
+                .with_line_number(true)
+                .with_span_events(FmtSpan::CLOSE);
+
+            #[cfg(feature = "otel")]
+            let _ = base.with(otel_layer).with(fmt_layer).try_init();
+            #[cfg(not(feature = "otel"))]
+            let _ = base.with(fmt_layer).try_init();
+        },
+        LogFormat::Compact => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .compact()
+                .with_ansi(true)
+                .with_target(true)
+                .with_span_events(FmtSpan::CLOSE);
+
+            #[cfg(feature = "otel")]
+            let _ = base.with(otel_layer).with(fmt_layer).try_init();
+            #[cfg(not(feature = "otel"))]
+            let _ = base.with(fmt_layer).try_init();
+        },
+        LogFormat::Json => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(true)
+                .with_target(true);
+
+            #[cfg(feature = "otel")]
+            let _ = base.with(otel_layer).with(fmt_layer).try_init();
+            #[cfg(not(feature = "otel"))]
+            let _ = base.with(fmt_layer).try_init();
+        },
+    }
+
+    guard
+}
+
+/// Axum middleware recording request count, latency histogram, in-flight gauge, and dev log line.
+pub async fn track_http_metrics(req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let method = req.method().as_str().to_owned();
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| req.uri().path().to_owned(), |m| m.as_str().to_owned());
+
+    gauge!("http_requests_in_flight").increment(1.0);
+    let response = next.run(req).await;
+    gauge!("http_requests_in_flight").decrement(1.0);
+
+    let status = response.status().as_u16();
+    let status_str = status.to_string();
+    let elapsed = start.elapsed();
+    let latency_secs = elapsed.as_secs_f64();
+    let latency_ms = latency_secs * 1_000.0;
+
+    counter!(
+        "http_requests_total",
+        "method" => method.clone(),
+        "path" => path.clone(),
+        "status" => status_str.clone()
+    )
+    .increment(1);
+    histogram!(
+        "http_request_duration_seconds",
+        "method" => method.clone(),
+        "path" => path.clone(),
+        "status" => status_str
+    )
+    .record(latency_secs);
+
+    // Avoid spamming access logs on scrape endpoints.
+    if path != "/metrics" {
+        if status >= 500 {
+            tracing::error!(
+                method = %method,
+                path = %path,
+                status,
+                latency_ms = format_args!("{latency_ms:.2}"),
+                "http request completed"
+            );
+        } else if status >= 400 {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                status,
+                latency_ms = format_args!("{latency_ms:.2}"),
+                "http request completed"
+            );
+        } else {
+            tracing::info!(
+                method = %method,
+                path = %path,
+                status,
+                latency_ms = format_args!("{latency_ms:.2}"),
+                "http request completed"
+            );
+        }
+    }
+
+    response
+}
+
+/// Snapshot of current process and host resource metrics.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeSnapshot {
+    /// Process CPU usage percentage (0..100+ across cores).
+    pub cpu_usage_percent: f64,
+    /// Process resident set size in bytes.
+    pub memory_rss_bytes: u64,
+    /// Process virtual memory size in bytes.
+    pub memory_virtual_bytes: u64,
+    /// Host memory currently in use in bytes.
+    pub system_memory_used_bytes: u64,
+    /// Host total memory in bytes.
+    pub system_memory_total_bytes: u64,
+    /// Process uptime in seconds.
+    pub uptime_secs: u64,
+}
+
+/// Collects a single process/host resource sample and updates Prometheus gauges.
+#[must_use]
+pub fn record_runtime_snapshot(
+    system: &mut System,
+    pid: Pid,
+    started_at: Instant,
+) -> RuntimeSnapshot {
+    system.refresh_memory();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cpu().with_memory(),
+    );
+
+    let (cpu_usage_percent, memory_rss_bytes, memory_virtual_bytes) =
+        system.process(pid).map_or((0.0, 0, 0), |proc_info| {
+            (
+                f64::from(proc_info.cpu_usage()),
+                proc_info.memory(),
+                proc_info.virtual_memory(),
+            )
+        });
+
+    let system_memory_used_bytes = system.used_memory();
+    let system_memory_total_bytes = system.total_memory();
+    let uptime_secs = started_at.elapsed().as_secs();
+
+    gauge!("process_cpu_usage_percent").set(cpu_usage_percent);
+    gauge!("process_memory_rss_bytes").set(bytes_to_f64(memory_rss_bytes));
+    gauge!("process_memory_virtual_bytes").set(bytes_to_f64(memory_virtual_bytes));
+    gauge!("system_memory_used_bytes").set(bytes_to_f64(system_memory_used_bytes));
+    gauge!("system_memory_total_bytes").set(bytes_to_f64(system_memory_total_bytes));
+    gauge!("process_uptime_seconds").set(u64_to_f64(uptime_secs));
+
+    RuntimeSnapshot {
+        cpu_usage_percent,
+        memory_rss_bytes,
+        memory_virtual_bytes,
+        system_memory_used_bytes,
+        system_memory_total_bytes,
+        uptime_secs,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn bytes_to_f64(bytes: u64) -> f64 {
+    bytes as f64
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn u64_to_f64(value: u64) -> f64 {
+    value as f64
+}
+
+/// Spawns a background task refreshing CPU/memory/uptime gauges every 5s and logging
+/// a periodic runtime summary when `log_interval_secs > 0`.
+#[must_use]
+pub fn spawn_runtime_metrics_collector(
+    log_interval_secs: u64,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    let started_at = Instant::now();
+    tokio::spawn(async move {
+        let mut system = match System::new() {
+            Ok(sys) => sys,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to initialize sysinfo collector; runtime metrics disabled");
+                return;
+            },
+        };
+        let pid = Pid::from_u32(std::process::id());
+        // Prime initial CPU reading so the first reported delta is accurate.
+        let _ = record_runtime_snapshot(&mut system, pid, started_at);
+
+        let mut scrape_tick = tokio::time::interval(Duration::from_secs(5));
+        scrape_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_log = Instant::now();
+
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    tracing::debug!("runtime metrics collector stopped");
+                    break;
+                }
+                _ = scrape_tick.tick() => {
+                    let snap = record_runtime_snapshot(&mut system, pid, started_at);
+                    if log_interval_secs > 0
+                        && last_log.elapsed() >= Duration::from_secs(log_interval_secs)
+                    {
+                        last_log = Instant::now();
+                        let rss_mb = bytes_to_f64(snap.memory_rss_bytes) / (1024.0 * 1024.0);
+                        let vmem_mb = bytes_to_f64(snap.memory_virtual_bytes) / (1024.0 * 1024.0);
+                        let sys_pct = if snap.system_memory_total_bytes > 0 {
+                            (bytes_to_f64(snap.system_memory_used_bytes)
+                                / bytes_to_f64(snap.system_memory_total_bytes))
+                                * 100.0
+                        } else {
+                            0.0
+                        };
+                        tracing::info!(
+                            cpu_pct = format_args!("{:.2}", snap.cpu_usage_percent),
+                            rss_mb = format_args!("{rss_mb:.1}"),
+                            vmem_mb = format_args!("{vmem_mb:.1}"),
+                            sys_mem_pct = format_args!("{sys_pct:.1}"),
+                            uptime_secs = snap.uptime_secs,
+                            "runtime metrics snapshot"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_nonzero_process_memory_snapshot() -> Result<(), sysinfo::Error> {
+        let mut system = System::new()?;
+        let pid = Pid::from_u32(std::process::id());
+        let snap = record_runtime_snapshot(&mut system, pid, Instant::now());
+        assert!(snap.memory_rss_bytes > 0);
+        assert!(snap.system_memory_total_bytes > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn renders_prometheus_metrics_output() -> Result<(), sysinfo::Error> {
+        let _ = init_prometheus_recorder();
+        let mut system = System::new()?;
+        let pid = Pid::from_u32(std::process::id());
+        let _ = record_runtime_snapshot(&mut system, pid, Instant::now());
+        let output = render_prometheus_metrics();
+        assert!(output.contains("process_memory_rss_bytes"));
+        Ok(())
+    }
 }

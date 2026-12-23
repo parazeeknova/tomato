@@ -6,6 +6,37 @@ use thiserror::Error;
 /// Default HMAC-SHA256 webhook secret documented in `AGENTS.md`.
 pub const DEFAULT_PAYMENT_WEBHOOK_SECRET: &str = "whsec_aiopen_r2_test";
 
+/// Default AI support model (Meta Muse Ember 1.1).
+pub const DEFAULT_LLM_MODEL: &str = "muse-ember-1.1";
+
+/// Default OpenTelemetry service name.
+pub const DEFAULT_OTEL_SERVICE_NAME: &str = "tomato-live";
+
+/// Log rendering format selected via `LOG_FORMAT` (defaults to `Pretty` in dev/test, `Json` in
+/// prod).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// Colored multi-line pretty logs with spans, targets, and source locations (best for dev).
+    Pretty,
+    /// Colored single-line compact logs (good for dense local terminal output).
+    Compact,
+    /// Structured JSON logs for production log collectors.
+    Json,
+}
+
+impl LogFormat {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "pretty" => Ok(Self::Pretty),
+            "compact" => Ok(Self::Compact),
+            "json" => Ok(Self::Json),
+            _ => Err(format!(
+                "expected 'pretty', 'compact', or 'json', got '{raw}'"
+            )),
+        }
+    }
+}
+
 /// Typed runtime configuration loaded via layered environment precedence:
 ///
 /// 1. Existing process environment variables (highest priority)
@@ -30,9 +61,15 @@ pub struct AppConfig {
     pub rider_offline_ms: u64,
     /// Optional API key for grounded AI support (`/api/support/ask`).
     pub llm_api_key: Option<String>,
-    /// Model name used when `llm_api_key` is set.
+    /// Model name used when `llm_api_key` is set (defaults to Meta `muse-ember-1.1`).
     pub llm_model: String,
-    /// Optional OTLP exporter endpoint for OpenTelemetry traces.
+    /// Log formatting mode (`pretty`, `compact`, or `json`).
+    pub log_format: LogFormat,
+    /// Interval in seconds for logging CPU/memory/uptime snapshots (`0` disables log snapshots).
+    pub metrics_log_interval_secs: u64,
+    /// Service name exported to OpenTelemetry resource attributes.
+    pub otel_service_name: String,
+    /// Optional OTLP exporter endpoint for OpenTelemetry traces and metrics.
     pub otel_exporter_otlp_endpoint: Option<String>,
     /// HTTP bind host.
     pub host: String,
@@ -135,6 +172,28 @@ impl AppConfig {
                 })
         };
 
+        let app_env = get("APP_ENV")
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "development".to_owned());
+
+        let default_log_format = if app_env.eq_ignore_ascii_case("production") {
+            LogFormat::Json
+        } else {
+            LogFormat::Pretty
+        };
+
+        let log_format = get("LOG_FORMAT").filter(|v| !v.trim().is_empty()).map_or(
+            Ok(default_log_format),
+            |raw| {
+                LogFormat::parse(&raw).map_err(|reason| ConfigError::InvalidVar {
+                    key: "LOG_FORMAT",
+                    reason,
+                })
+            },
+        )?;
+
+        let default_metrics_interval = u64::from(!app_env.eq_ignore_ascii_case("test")) * 30;
+
         Ok(Self {
             database_url: required("DATABASE_URL")?,
             redis_url: required("REDIS_URL")?,
@@ -148,16 +207,22 @@ impl AppConfig {
             llm_api_key: get("LLM_API_KEY").filter(|v| !v.trim().is_empty()),
             llm_model: get("LLM_MODEL")
                 .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "gemini-2.5-flash".to_owned()),
+                .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_owned()),
+            log_format,
+            metrics_log_interval_secs: parse_u64(
+                "METRICS_LOG_INTERVAL_SECS",
+                default_metrics_interval,
+            )?,
+            otel_service_name: get("OTEL_SERVICE_NAME")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_OTEL_SERVICE_NAME.to_owned()),
             otel_exporter_otlp_endpoint: get("OTEL_EXPORTER_OTLP_ENDPOINT")
                 .filter(|v| !v.trim().is_empty()),
             host: get("HOST")
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| "0.0.0.0".to_owned()),
             port: parse_u16("PORT", 8080)?,
-            app_env: get("APP_ENV")
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "development".to_owned()),
+            app_env,
         })
     }
 
@@ -194,8 +259,20 @@ mod tests {
         assert_eq!(cfg.offer_timeout_ms, 30_000);
         assert_eq!(cfg.rider_offline_ms, 60_000);
         assert_eq!(cfg.port, 8080);
-        assert_eq!(cfg.llm_model, "gemini-2.5-flash");
+        assert_eq!(cfg.llm_model, "muse-ember-1.1");
+        assert_eq!(cfg.log_format, LogFormat::Pretty);
+        assert_eq!(cfg.metrics_log_interval_secs, 30);
+        assert_eq!(cfg.otel_service_name, "tomato-live");
         assert_eq!(cfg.bind_addr(), "0.0.0.0:8080");
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_to_json_logs_in_production() -> Result<(), ConfigError> {
+        let mut env = base_env();
+        env.insert("APP_ENV".to_owned(), "production".to_owned());
+        let cfg = AppConfig::from_lookup(|k| env.get(k).cloned())?;
+        assert_eq!(cfg.log_format, LogFormat::Json);
         Ok(())
     }
 
@@ -203,6 +280,20 @@ mod tests {
     fn errors_when_required_var_missing() {
         let err = AppConfig::from_lookup(|_| None);
         assert!(matches!(err, Err(ConfigError::MissingVar("DATABASE_URL"))));
+    }
+
+    #[test]
+    fn rejects_invalid_log_format() {
+        let mut env = base_env();
+        env.insert("LOG_FORMAT".to_owned(), "xml".to_owned());
+        let err = AppConfig::from_lookup(|k| env.get(k).cloned());
+        assert!(matches!(
+            err,
+            Err(ConfigError::InvalidVar {
+                key: "LOG_FORMAT",
+                ..
+            })
+        ));
     }
 
     #[test]

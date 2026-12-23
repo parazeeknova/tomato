@@ -3,7 +3,7 @@ resolver = "3"
 members = [".", "tools/repo_hooks"]
 
 [workspace.package]
-version = "0.0.7"
+version = "0.0.8"
 edition = "2024"
 rust-version = "1.103"
 license = "MIT"
@@ -58,13 +58,16 @@ jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 sha2 = "0.11.3"
 subtle = "2.6.1"
 
-# Observability
+# Observability (colored dev logs, runtime metrics, Prometheus, optional OTel OTLP)
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 opentelemetry = "0.33.1"
-opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic", "trace"] }
-opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic", "metrics", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["metrics", "rt-tokio", "trace"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tracing = "0.1.45"
 tracing-opentelemetry = "0.34.0"
-tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
+tracing-subscriber = { version = "0.3.24", features = ["ansi", "env-filter", "fmt", "json", "time"] }
 
 # HTTP client, concurrency helpers & CLI
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -163,6 +166,8 @@ dotenvy.workspace = true
 hex.workspace = true
 hmac.workspace = true
 jsonwebtoken.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
@@ -175,6 +180,7 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

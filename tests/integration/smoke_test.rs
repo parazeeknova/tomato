@@ -22,6 +22,10 @@ async fn smoke_health_openapi_postgres19_and_redis86() {
     let spec: Value = openapi_resp.json();
     assert_eq!(spec["info"]["title"], "Tomato Live API");
 
+    let metrics_resp = server.get("/metrics").await;
+    metrics_resp.assert_status(StatusCode::OK);
+    assert!(metrics_resp.text().contains("http_requests_total"));
+
     // 2. Verify PostgreSQL 19 version and schema invariants.
     let pg_version_num: i32 = sqlx::query_scalar("SHOW server_version_num")
         .fetch_one(&ctx.db)
