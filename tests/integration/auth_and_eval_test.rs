@@ -246,6 +246,30 @@ async fn test_eval_actors_disabled_returns_404() {
     resp.assert_status(StatusCode::NOT_FOUND);
     assert_error_envelope(&resp.json(), "NOT_FOUND");
 
+    // Disabled hooks must return 404 BEFORE JSON extraction, even for `{}` or malformed JSON.
+    for body in ["{}", "{not-json"] {
+        let resp = server
+            .post("/api/eval/actors")
+            .content_type("application/json")
+            .bytes(body.as_bytes().to_vec().into())
+            .await;
+        resp.assert_status(StatusCode::NOT_FOUND);
+        assert_error_envelope(&resp.json(), "NOT_FOUND");
+    }
+
+    // Enabled hooks must return 400 JSON envelope (not Axum plain-text 422) for `{}` / invalid
+    // JSON.
+    let enabled_server = TestServer::new(build_router(ctx.state_with_eval(true)));
+    for body in ["{}", "{not-json"] {
+        let resp = enabled_server
+            .post("/api/eval/actors")
+            .content_type("application/json")
+            .bytes(body.as_bytes().to_vec().into())
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+        assert_error_envelope(&resp.json(), "INVALID_PAYLOAD");
+    }
+
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&ctx.db)
         .await

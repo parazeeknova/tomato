@@ -427,11 +427,12 @@ async fn test_payment_webhook_security_and_concurrent_replay() {
         .await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
 
-    // Wrong secret & expired/future timestamps -> 401.
+    // Wrong secret & expired/future timestamps well outside ±300s live-clock boundary -> 401.
+    // Exact ±300/301 boundary checks live in the fixed-clock unit test in src/payments/mod.rs.
     for bad_sig in [
         sign_body("wrong_secret", ts, &raw_body),
-        sign_body(secret, ts - 301, &raw_body),
-        sign_body(secret, ts + 301, &raw_body),
+        sign_body(secret, ts - 360, &raw_body),
+        sign_body(secret, ts + 360, &raw_body),
     ] {
         let resp = server
             .post("/api/payments/webhook")
@@ -508,4 +509,371 @@ async fn test_payment_webhook_security_and_concurrent_replay() {
     let evt: Value = serde_json::from_str(&payload).expect("json");
     assert_eq!(evt["status"], "ACCEPTED");
     assert_eq!(evt["payment_status"], "PAID");
+
+    // payment.failed for missing order -> 404 and leaves processed_webhooks uncommitted.
+    let missing_evt_id = "evt_failed_missing_1";
+    let missing_body = serde_json::to_vec(&json!({
+        "id": missing_evt_id,
+        "type": "payment.failed",
+        "data": { "order_id": Uuid::new_v4(), "amount": 25.0 }
+    }))
+    .expect("json");
+    let resp = server
+        .post("/api/payments/webhook")
+        .add_header(X_SIG, sign_body(secret, ts, &missing_body))
+        .bytes(missing_body.into())
+        .await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    assert_error_envelope(&resp.json(), "NOT_FOUND");
+    let dedupe_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM processed_webhooks WHERE event_id = $1")
+            .bind(missing_evt_id)
+            .fetch_one(&ctx.db)
+            .await
+            .expect("count dedupe");
+    assert_eq!(dedupe_count, 0);
+
+    // payment.failed for already-PAID order -> 200 processed no-op (stays PAID).
+    let paid_fail_body = serde_json::to_vec(&json!({
+        "id": "evt_failed_after_paid_1",
+        "type": "payment.failed",
+        "data": { "order_id": order_id, "amount": 25.0 }
+    }))
+    .expect("json");
+    let resp = server
+        .post("/api/payments/webhook")
+        .add_header(X_SIG, sign_body(secret, ts, &paid_fail_body))
+        .bytes(paid_fail_body.into())
+        .await;
+    resp.assert_status(StatusCode::OK);
+    let payment_status: String =
+        sqlx::query_scalar("SELECT payment_status FROM orders WHERE id = $1")
+            .bind(order_uuid)
+            .fetch_one(&ctx.db)
+            .await
+            .expect("payment status");
+    assert_eq!(payment_status, "PAID");
+}
+
+static MATRIX_CTX: tokio::sync::OnceCell<TestContext> = tokio::sync::OnceCell::const_new();
+
+struct MatrixHandle {
+    db: sqlx::PgPool,
+    redis: redis::aio::ConnectionManager,
+    config: Arc<tomato::config::AppConfig>,
+}
+
+impl MatrixHandle {
+    fn router(&self) -> axum::Router {
+        tomato::build_router(tomato::AppState {
+            config: Arc::clone(&self.config),
+            db: self.db.clone(),
+            redis: self.redis.clone(),
+        })
+    }
+}
+
+async fn matrix_handle() -> MatrixHandle {
+    let base = MATRIX_CTX.get_or_init(TestContext::start).await;
+    // Open fresh runtime-local pool/connection handles so no I/O driver outlives its #[tokio::test]
+    // runtime.
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&base.database_url)
+        .await
+        .expect("connect matrix postgres");
+    let redis_client = redis::Client::open(base.redis_url.as_str()).expect("open matrix redis");
+    let redis = redis::aio::ConnectionManager::new(redis_client)
+        .await
+        .expect("connect matrix redis");
+    MatrixHandle {
+        db,
+        redis,
+        config: Arc::clone(&base.config),
+    }
+}
+
+/// Parameterized integration matrix required by `docs/context.md` covering legal & illegal
+/// transitions, unpaid `PLACED -> ACCEPTED` rejection, and cancellation releasing rider capacity.
+#[rstest::rstest]
+#[case(
+    "PLACED",
+    "PENDING",
+    "ACCEPTED",
+    "restaurant",
+    false,
+    Some(409),
+    Some("PAYMENT_REQUIRED")
+)]
+#[case("PLACED", "PAID", "ACCEPTED", "restaurant", false, Some(200), None)]
+#[case("PLACED", "PENDING", "CANCELLED", "customer", false, Some(200), None)]
+#[case(
+    "PLACED",
+    "PENDING",
+    "READY",
+    "restaurant",
+    false,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case(
+    "PLACED",
+    "PENDING",
+    "PICKED_UP",
+    "rider",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case(
+    "PLACED",
+    "PENDING",
+    "DELIVERED",
+    "rider",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case("ACCEPTED", "PAID", "ACCEPTED", "restaurant", false, Some(200), None)]
+#[case("ACCEPTED", "PAID", "READY", "restaurant", false, Some(200), None)]
+#[case("ACCEPTED", "PAID", "CANCELLED", "customer", false, Some(200), None)]
+#[case(
+    "ACCEPTED",
+    "PAID",
+    "PICKED_UP",
+    "rider",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case("READY", "PAID", "PICKED_UP", "rider", true, Some(200), None)]
+#[case("READY", "PAID", "CANCELLED", "customer", true, Some(200), None)]
+#[case(
+    "READY",
+    "PAID",
+    "DELIVERED",
+    "rider",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case("PICKED_UP", "PAID", "DELIVERED", "rider", true, Some(200), None)]
+#[case(
+    "PICKED_UP",
+    "PAID",
+    "CANCELLED",
+    "customer",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case(
+    "DELIVERED",
+    "PAID",
+    "CANCELLED",
+    "admin",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case(
+    "DELIVERED",
+    "PAID",
+    "READY",
+    "admin",
+    true,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case(
+    "CANCELLED",
+    "PAID",
+    "ACCEPTED",
+    "admin",
+    false,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[case(
+    "CANCELLED",
+    "PAID",
+    "READY",
+    "admin",
+    false,
+    Some(409),
+    Some("INVALID_STATE_TRANSITION")
+)]
+#[tokio::test]
+async fn test_order_state_machine_matrix(
+    #[case] from_status: &str,
+    #[case] payment_status: &str,
+    #[case] to_status: &str,
+    #[case] actor_role: &str,
+    #[case] with_rider: bool,
+    #[case] expected_http: Option<u16>,
+    #[case] expected_code: Option<&str>,
+) {
+    let ctx = matrix_handle().await;
+    let server = TestServer::new(ctx.router());
+    let actors = seed_basic_actors(&server, 1, 1, 1).await;
+
+    let cust_tok = actors["customers"][0]["token"].as_str().expect("cust");
+    let rest_id = actors["restaurants"][0]["id"].as_str().expect("rest id");
+    let rest_tok = actors["restaurants"][0]["token"]
+        .as_str()
+        .expect("rest tok");
+    let rider_id = Uuid::parse_str(actors["riders"][0]["id"].as_str().expect("rider")).expect("id");
+    let rider_tok = actors["riders"][0]["token"].as_str().expect("rider tok");
+    let admin_tok = tomato::auth::issue_token(
+        Uuid::new_v4(),
+        tomato::auth::Role::Admin,
+        &ctx.config.jwt_secret,
+    )
+    .expect("admin tok");
+
+    let idem = format!("matrix-{}", Uuid::new_v4());
+    let order = create_order(&server, cust_tok, rest_id, &idem).await;
+    let order_uuid = Uuid::parse_str(order["id"].as_str().expect("id")).expect("uuid");
+
+    sqlx::query("UPDATE orders SET status = $2, payment_status = $3 WHERE id = $1")
+        .bind(order_uuid)
+        .bind(from_status)
+        .bind(payment_status)
+        .execute(&ctx.db)
+        .await
+        .expect("seed order state");
+
+    if with_rider {
+        sqlx::query("UPDATE orders SET rider_id = $2, assigned_at = NOW() WHERE id = $1")
+            .bind(order_uuid)
+            .bind(rider_id)
+            .execute(&ctx.db)
+            .await
+            .expect("assign rider");
+        sqlx::query("UPDATE riders SET active_order_count = 1 WHERE id = $1")
+            .bind(rider_id)
+            .execute(&ctx.db)
+            .await
+            .expect("inc rider");
+    }
+
+    let tok = match actor_role {
+        "customer" => cust_tok,
+        "restaurant" => rest_tok,
+        "rider" => rider_tok,
+        _ => &admin_tok,
+    };
+
+    let resp = server
+        .post(&format!("/api/orders/{order_uuid}/status"))
+        .add_header(AUTHORIZATION, auth_hdr(tok))
+        .json(&json!({ "status": to_status }))
+        .await;
+
+    let expected_status = StatusCode::from_u16(expected_http.expect("status")).expect("code");
+    resp.assert_status(expected_status);
+
+    if let Some(code) = expected_code {
+        assert_error_envelope(&resp.json(), code);
+    } else {
+        assert_eq!(resp.json::<Value>()["status"], to_status);
+        if with_rider && (to_status == "CANCELLED" || to_status == "DELIVERED") {
+            let active: i32 =
+                sqlx::query_scalar("SELECT active_order_count FROM riders WHERE id = $1")
+                    .bind(rider_id)
+                    .fetch_one(&ctx.db)
+                    .await
+                    .expect("rider active count");
+            assert_eq!(
+                active, 0,
+                "expected rider capacity release on {from_status} -> {to_status}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_orders_extractor_envelopes_openapi_and_outbox_recovery() {
+    let ctx = matrix_handle().await;
+    let server = TestServer::new(ctx.router());
+    let actors = seed_basic_actors(&server, 1, 1, 0).await;
+    let cust_tok = actors["customers"][0]["token"].as_str().expect("cust");
+    let rest_id = actors["restaurants"][0]["id"].as_str().expect("rest id");
+
+    // Malformed JSON and invalid UUID return unified 400 error envelope.
+    let bad_json = server
+        .post("/api/orders")
+        .add_header(AUTHORIZATION, auth_hdr(cust_tok))
+        .add_header(IDEM_KEY, HeaderValue::from_static("bad-json-1"))
+        .content_type("application/json")
+        .bytes("{bad".into())
+        .await;
+    bad_json.assert_status(StatusCode::BAD_REQUEST);
+    assert_error_envelope(&bad_json.json(), "INVALID_PAYLOAD");
+
+    let bad_uuid = server
+        .get("/api/orders/not-a-uuid")
+        .add_header(AUTHORIZATION, auth_hdr(cust_tok))
+        .await;
+    bad_uuid.assert_status(StatusCode::BAD_REQUEST);
+    assert_error_envelope(&bad_uuid.json(), "INVALID_PATH_PARAM");
+
+    let bad_status = server
+        .post(&format!("/api/orders/{}/status", Uuid::new_v4()))
+        .add_header(AUTHORIZATION, auth_hdr(cust_tok))
+        .json(&json!({ "status": "TELEPORTED" }))
+        .await;
+    bad_status.assert_status(StatusCode::BAD_REQUEST);
+    assert_error_envelope(&bad_status.json(), "INVALID_PAYLOAD");
+
+    // OpenAPI spec declares Idempotency-Key as a required header parameter on POST /api/orders.
+    let spec: Value = server.get("/openapi.json").await.json();
+    let params = spec["paths"]["/api/orders"]["post"]["parameters"]
+        .as_array()
+        .expect("POST /api/orders parameters");
+    assert!(
+        params.iter().any(|p| {
+            p["name"] == "Idempotency-Key" && p["in"] == "header" && p["required"] == true
+        }),
+        "missing required Idempotency-Key header in OpenAPI: {params:?}"
+    );
+
+    // Durable dispatch outbox recovery retries pending READY intents.
+    let order = create_order(
+        &server,
+        cust_tok,
+        rest_id,
+        &format!("outbox-{}", Uuid::new_v4()),
+    )
+    .await;
+    let order_uuid = Uuid::parse_str(order["id"].as_str().expect("id")).expect("uuid");
+    sqlx::query("UPDATE orders SET status = 'READY', payment_status = 'PAID' WHERE id = $1")
+        .bind(order_uuid)
+        .execute(&ctx.db)
+        .await
+        .expect("set READY");
+    sqlx::query(
+        "INSERT INTO order_events (order_id, from_status, to_status, actor_role, metadata) \
+         VALUES ($1, 'ACCEPTED', 'READY', 'restaurant', $2)",
+    )
+    .bind(order_uuid)
+    .bind(json!({ "dispatch_enqueue_pending": true }))
+    .execute(&ctx.db)
+    .await
+    .expect("seed pending event");
+
+    let flushed = tomato::orders::flush_pending_dispatch_enqueues(&ctx.db, &ctx.redis)
+        .await
+        .expect("flush outbox");
+    assert_eq!(flushed, 1);
+
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM order_events \
+         WHERE order_id = $1 AND metadata->>'dispatch_enqueue_pending' = 'true'",
+    )
+    .bind(order_uuid)
+    .fetch_one(&ctx.db)
+    .await
+    .expect("count remaining");
+    assert_eq!(remaining, 0);
 }
