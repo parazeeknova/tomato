@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+# Cancel superseded runs on the same PR or branch to keep feedback fast and save runner minutes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  static_checks:
+    name: Format & Commit Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install nightly-2026-12-23 --profile minimal --component rustfmt && rustup default nightly-2026-12-23
+
+      - name: Install taplo
+        uses: taiki-e/install-action@v2
+        with:
+          tool: taplo
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check TOML formatting
+        run: taplo fmt --check
+
+      - name: Check PR commit message format
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          pattern='^(feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)\[[A-Z][A-Z0-9_-]*\]: .{3,}$'
+          git log --format=%s "${BASE_SHA}..${HEAD_SHA}" | while IFS= read -r subject; do
+            case "$subject" in
+              Merge\ *|Revert\ \"*|fixup!\ *|squash!\ *) continue ;;
+            esac
+            if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+              echo "::error::Invalid commit message format: '$subject' (expected '<type>[<SCOPE>]: <summary>')"
+              exit 1
+            fi
+          done
+
+  clippy:
+    name: Clippy (all features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install nightly-2026-12-23 --profile minimal --component clippy && rustup default nightly-2026-12-23
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-clippy
+          cache-on-failure: true
+
+      - name: Run strict Clippy across workspace & all features
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test_unit:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install nightly-2026-12-23 --profile minimal && rustup default nightly-2026-12-23
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test-unit
+          cache-on-failure: true
+
+      - name: Run unit tests
+        run: cargo nextest run --workspace --profile unit --locked
+
+  test_integration:
+    name: Integration Tests (PG19 + Redis 8.6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install nightly-2026-12-23 --profile minimal && rustup default nightly-2026-12-23
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test-integration
+          cache-on-failure: true
+
+      - name: Pre-pull Postgres 19 and Redis 8.6 images in parallel
+        run: |
+          docker pull postgres:19-alpine &
+          docker pull redis:8.6-alpine &
+          wait
+
+      - name: Run Testcontainers integration suite
+        run: cargo nextest run --workspace --profile integration --locked
+
+  security:
+    name: Supply Chain (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
