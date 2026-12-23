@@ -9,18 +9,22 @@ use crate::test_helpers::TestContext;
 async fn smoke_health_openapi_postgres19_and_redis86() {
     let ctx = TestContext::start().await;
 
-    // 1. Verify Axum router health and OpenAPI JSON endpoints.
+    // 1. Verify Axum router live health (checks PG19 + Redis 8.6), OpenAPI JSON, and /metrics.
     let server = TestServer::new(ctx.router());
     let health_resp = server.get("/health").await;
     health_resp.assert_status(StatusCode::OK);
     let body: Value = health_resp.json();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["service"], "tomato-live");
+    assert_eq!(body["postgres"], "ok");
+    assert_eq!(body["redis"], "ok");
 
     let openapi_resp = server.get("/openapi.json").await;
     openapi_resp.assert_status(StatusCode::OK);
     let spec: Value = openapi_resp.json();
     assert_eq!(spec["info"]["title"], "Tomato Live API");
+    assert!(spec["paths"].get("/api/auth/me").is_some());
+    assert!(spec["paths"].get("/api/eval/actors").is_some());
 
     let metrics_resp = server.get("/metrics").await;
     metrics_resp.assert_status(StatusCode::OK);
@@ -74,4 +78,18 @@ async fn smoke_health_openapi_postgres19_and_redis86() {
         .await
         .expect("redis XADD");
     assert_ne!(stream_id, "");
+}
+
+#[tokio::test]
+async fn health_returns_503_when_postgres_pool_is_closed() {
+    let ctx = TestContext::start().await;
+    let server = TestServer::new(ctx.router());
+
+    ctx.db.close().await;
+    let resp = server.get("/health").await;
+    resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = resp.json();
+    assert_eq!(body["error"]["code"], "SERVICE_UNAVAILABLE");
+    assert!(body["error"]["message"].is_string());
+    assert!(body["error"]["details"].is_object());
 }

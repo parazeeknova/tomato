@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use testcontainers::ImageExt;
@@ -7,7 +8,7 @@ use testcontainers::core::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::redis::Redis;
-use tomato::config::{AppConfig, DEFAULT_PAYMENT_WEBHOOK_SECRET};
+use tomato::config::{AppConfig, DEFAULT_LLM_MODEL, DEFAULT_PAYMENT_WEBHOOK_SECRET, LogFormat};
 use tomato::{AppState, build_router};
 
 /// PostgreSQL image tag used by both dev compose and Testcontainers.
@@ -23,6 +24,8 @@ pub(crate) struct TestContext {
     pub(crate) _redis: ContainerAsync<Redis>,
     /// Connected PostgreSQL 19 pool with migrations applied.
     pub(crate) db: PgPool,
+    /// Multiplexed Redis 8.6 connection manager.
+    pub(crate) redis: ConnectionManager,
     /// PostgreSQL 19 connection URL.
     #[allow(dead_code)]
     pub(crate) database_url: String,
@@ -35,12 +38,17 @@ pub(crate) struct TestContext {
 impl TestContext {
     /// Starts isolated `postgres:19-alpine` and `redis:8.6-alpine` containers and runs migrations.
     pub(crate) async fn start() -> Self {
+        Self::start_with_eval(true).await
+    }
+
+    /// Starts isolated containers with configurable `ENABLE_EVAL_HOOKS`.
+    pub(crate) async fn start_with_eval(enable_eval_hooks: bool) -> Self {
         let postgres = Postgres::default()
             .with_tag(POSTGRES_TAG)
             .start()
             .await
             .expect("start postgres:19-alpine container");
-        let redis = Redis::default()
+        let redis_container = Redis::default()
             .with_tag(REDIS_TAG)
             .start()
             .await
@@ -50,13 +58,16 @@ impl TestContext {
             .get_host_port_ipv4(5432)
             .await
             .expect("postgres port");
-        let redis_port = redis.get_host_port_ipv4(6379).await.expect("redis port");
+        let redis_port = redis_container
+            .get_host_port_ipv4(6379)
+            .await
+            .expect("redis port");
 
         let database_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres");
         let redis_url = format!("redis://127.0.0.1:{redis_port}");
 
         let db = PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(16)
             .connect(&database_url)
             .await
             .expect("connect to postgres:19-alpine");
@@ -66,17 +77,22 @@ impl TestContext {
             .await
             .expect("apply migrations/0001_init.sql");
 
+        let redis_client = redis::Client::open(redis_url.as_str()).expect("open redis client");
+        let redis = ConnectionManager::new(redis_client)
+            .await
+            .expect("connect redis connection manager");
+
         let config = Arc::new(AppConfig {
             database_url: database_url.clone(),
             redis_url: redis_url.clone(),
             jwt_secret: "test_jwt_secret_min_32_bytes_tomato_live".to_owned(),
             payment_webhook_secret: DEFAULT_PAYMENT_WEBHOOK_SECRET.to_owned(),
-            enable_eval_hooks: true,
+            enable_eval_hooks,
             offer_timeout_ms: 1_000,
             rider_offline_ms: 2_000,
             llm_api_key: None,
-            llm_model: "muse-ember-1.1".to_owned(),
-            log_format: tomato::config::LogFormat::Compact,
+            llm_model: DEFAULT_LLM_MODEL.to_owned(),
+            log_format: LogFormat::Compact,
             metrics_log_interval_secs: 0,
             otel_service_name: "tomato-live-test".to_owned(),
             otel_exporter_otlp_endpoint: None,
@@ -87,18 +103,37 @@ impl TestContext {
 
         Self {
             _postgres: postgres,
-            _redis: redis,
+            _redis: redis_container,
             db,
+            redis,
             database_url,
             redis_url,
             config,
         }
     }
 
+    /// Returns a cloned [`AppState`] wired to this context.
+    pub(crate) fn state(&self) -> AppState {
+        AppState {
+            config: Arc::clone(&self.config),
+            db: self.db.clone(),
+            redis: self.redis.clone(),
+        }
+    }
+
+    /// Returns an [`AppState`] with a custom `ENABLE_EVAL_HOOKS` flag sharing the same containers.
+    pub(crate) fn state_with_eval(&self, enable_eval_hooks: bool) -> AppState {
+        let mut cfg = (*self.config).clone();
+        cfg.enable_eval_hooks = enable_eval_hooks;
+        AppState {
+            config: Arc::new(cfg),
+            db: self.db.clone(),
+            redis: self.redis.clone(),
+        }
+    }
+
     /// Builds an Axum router wired to this test context.
     pub(crate) fn router(&self) -> axum::Router {
-        build_router(AppState {
-            config: Arc::clone(&self.config),
-        })
+        build_router(self.state())
     }
 }

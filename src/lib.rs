@@ -13,13 +13,19 @@ pub mod support;
 pub mod telemetry;
 pub mod tracking;
 
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::middleware::from_fn;
 use axum::response::IntoResponse;
 use axum::{Json, Router};
+use redis::aio::ConnectionManager;
 use serde::Serialize;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
@@ -29,24 +35,85 @@ use utoipa_axum::routes;
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::config::AppConfig;
-use crate::telemetry::{render_prometheus_metrics, track_http_metrics};
+use crate::error::AppError;
+use crate::telemetry::track_http_metrics;
+
+/// Timeout for individual dependency checks in `GET /health`.
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Shared application state injected into Axum handlers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AppState {
     /// Loaded typed configuration.
     pub config: Arc<AppConfig>,
+    /// PostgreSQL 19 connection pool.
+    pub db: PgPool,
+    /// Multiplexed auto-reconnecting Redis 8.6 connection manager.
+    pub redis: ConnectionManager,
+}
+
+impl fmt::Debug for AppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .field("db_size", &self.db.size())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connects PostgreSQL 19 + Redis 8.6, runs embedded SQLx migrations, and builds [`AppState`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] if connecting to either store or running migrations fails.
+pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError> {
+    let db = PgPoolOptions::new()
+        .max_connections(20)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&config.database_url)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to connect to PostgreSQL");
+            AppError::ServiceUnavailable {
+                message: "PostgreSQL connection failed".to_owned(),
+            }
+        })?;
+
+    sqlx::migrate!("./migrations")
+        .run(&db)
+        .await
+        .map_err(AppError::internal)?;
+
+    let redis_client = redis::Client::open(config.redis_url.as_str()).map_err(|err| {
+        tracing::error!(error = %err, "invalid Redis URL");
+        AppError::ServiceUnavailable {
+            message: "Redis configuration invalid".to_owned(),
+        }
+    })?;
+
+    let redis = ConnectionManager::new(redis_client).await.map_err(|err| {
+        tracing::error!(error = %err, "failed to connect to Redis");
+        AppError::ServiceUnavailable {
+            message: "Redis connection failed".to_owned(),
+        }
+    })?;
+
+    Ok(AppState { config, db, redis })
 }
 
 /// Response body for `GET /health`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct HealthResponse {
-    /// Service liveness indicator.
+    /// Overall service liveness indicator (`"ok"`).
     pub status: &'static str,
     /// Service name.
     pub service: &'static str,
     /// Current crate version.
     pub version: &'static str,
+    /// PostgreSQL connectivity indicator (`"ok"`).
+    pub postgres: &'static str,
+    /// Redis connectivity indicator (`"ok"`).
+    pub redis: &'static str,
 }
 
 #[derive(OpenApi)]
@@ -57,34 +124,70 @@ pub struct HealthResponse {
         description = "High-concurrency order dispatch and live delivery tracking backend."
     ),
     tags(
-        (name = "system", description = "Health, metrics, and service metadata endpoints")
+        (name = "system", description = "Health, metrics, and service metadata endpoints"),
+        (name = "auth", description = "JWT identity and RBAC endpoints"),
+        (name = "eval", description = "Evaluation actor seeding hooks"),
+        (name = "orders", description = "Order lifecycle, state machine, and PG19 idempotency"),
+        (name = "payments", description = "Signed payment webhooks and deduplication")
     )
 )]
 struct ApiDoc;
 
-/// Checks service liveness.
+/// Checks live PostgreSQL 19 and Redis 8.6 connectivity.
 #[utoipa::path(
     get,
     path = "/health",
     tag = "system",
     responses(
-        (status = 200, description = "Service is healthy", body = HealthResponse)
+        (status = 200, description = "Service and dependencies are healthy", body = HealthResponse),
+        (status = 503, description = "Dependency unavailable", body = error::ErrorEnvelope)
     )
 )]
-async fn health() -> (StatusCode, Json<HealthResponse>) {
-    (
+async fn health(
+    State(state): State<AppState>,
+) -> Result<(StatusCode, Json<HealthResponse>), AppError> {
+    let pg_check = tokio::time::timeout(
+        HEALTH_CHECK_TIMEOUT,
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.db),
+    )
+    .await;
+
+    if !matches!(pg_check, Ok(Ok(1))) {
+        tracing::error!("health check failed for PostgreSQL");
+        return Err(AppError::ServiceUnavailable {
+            message: "PostgreSQL health check failed".to_owned(),
+        });
+    }
+
+    let mut conn = state.redis.clone();
+    let redis_check = tokio::time::timeout(
+        HEALTH_CHECK_TIMEOUT,
+        redis::cmd("PING").query_async::<String>(&mut conn),
+    )
+    .await;
+
+    if !matches!(redis_check, Ok(Ok(ref pong)) if pong == "PONG") {
+        tracing::error!("health check failed for Redis");
+        return Err(AppError::ServiceUnavailable {
+            message: "Redis health check failed".to_owned(),
+        });
+    }
+
+    Ok((
         StatusCode::OK,
         Json(HealthResponse {
             status: "ok",
             service: "tomato-live",
             version: env!("CARGO_PKG_VERSION"),
+            postgres: "ok",
+            redis: "ok",
         }),
-    )
+    ))
 }
 
 /// Exposes Prometheus-format runtime and HTTP metrics.
 async fn metrics_endpoint() -> impl IntoResponse {
-    let body = render_prometheus_metrics();
+    let body = telemetry::render_prometheus_metrics();
     (
         StatusCode::OK,
         [(
@@ -96,12 +199,16 @@ async fn metrics_endpoint() -> impl IntoResponse {
 }
 
 /// Builds the full Axum [`Router`] with OpenAPI JSON (`/openapi.json`), Scalar UI (`/docs`),
-/// Prometheus metrics (`/metrics`), and request timing/metrics middleware.
+/// Prometheus metrics (`/metrics`), auth/eval/orders/payments routes, and metrics middleware.
 pub fn build_router(state: AppState) -> Router {
     let _ = telemetry::init_prometheus_recorder();
 
     let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(health))
+        .merge(auth::router())
+        .merge(eval::router())
+        .merge(orders::router())
+        .merge(payments::router())
         .split_for_parts();
 
     let openapi_json = api.clone();
@@ -117,7 +224,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .merge(Scalar::with_url("/docs", api))
         .layer(from_fn(track_http_metrics))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                    version = ?req.version(),
+                )
+            }),
+        )
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
