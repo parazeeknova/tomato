@@ -128,7 +128,9 @@ pub struct HealthResponse {
         (name = "auth", description = "JWT identity and RBAC endpoints"),
         (name = "eval", description = "Evaluation actor seeding hooks"),
         (name = "orders", description = "Order lifecycle, state machine, and PG19 idempotency"),
-        (name = "payments", description = "Signed payment webhooks and deduplication")
+        (name = "payments", description = "Signed payment webhooks and deduplication"),
+        (name = "locations", description = "Rider GPS GEO/heartbeat ingestion and offline sweeping"),
+        (name = "dispatch", description = "Async dispatch offers, lock-ordered accept, batching, and surge")
     )
 )]
 struct ApiDoc;
@@ -209,6 +211,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(eval::router())
         .merge(orders::router())
         .merge(payments::router())
+        .merge(locations::router())
+        .merge(dispatch::router())
         .split_for_parts();
 
     let openapi_json = api.clone();

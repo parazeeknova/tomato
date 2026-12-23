@@ -21,6 +21,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         state.redis.clone(),
         shutdown.clone(),
     );
+    let offline_sweeper_task = tomato::locations::spawn_offline_sweeper(
+        state.redis.clone(),
+        config.rider_offline_ms,
+        shutdown.clone(),
+    );
+    let dispatch_worker_task = tomato::dispatch::spawn_dispatch_worker(
+        state.db.clone(),
+        state.redis.clone(),
+        config.offer_timeout_ms,
+        config.rider_offline_ms,
+        shutdown.clone(),
+    );
+    let timeout_sweeper_task = tomato::dispatch::spawn_timeout_sweeper(
+        state.db.clone(),
+        state.redis.clone(),
+        shutdown.clone(),
+    );
+    let reconciler_task = tomato::dispatch::spawn_reconciler(
+        state.db.clone(),
+        state.redis.clone(),
+        config.offer_timeout_ms,
+        config.rider_offline_ms,
+        shutdown.clone(),
+    );
     let bind_addr = config.bind_addr();
     let app = build_router(state);
 
@@ -45,6 +69,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
 
+    let _ = reconciler_task.await;
+    let _ = timeout_sweeper_task.await;
+    let _ = dispatch_worker_task.await;
+    let _ = offline_sweeper_task.await;
     let _ = dispatch_flusher_task.await;
     let _ = metrics_task.await;
     telemetry_guard.shutdown();
