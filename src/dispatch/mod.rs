@@ -515,6 +515,28 @@ async fn pick_best_candidate(
     Ok(best_free.or(best_batch).map(|(_, id)| id))
 }
 
+async fn find_candidate_across_radii(
+    db: &PgPool,
+    redis: &ConnectionManager,
+    surge: SurgeSnapshot,
+    pickup: GeoPoint,
+    dropoff: GeoPoint,
+    rider_offline_ms: u64,
+    excluded: &HashSet<Uuid>,
+) -> Result<Option<Uuid>, AppError> {
+    for radius_km in surge.search_radii_km() {
+        let online =
+            filter_online_geo_candidates(redis, pickup, *radius_km, rider_offline_ms, excluded)
+                .await?;
+        if let Some(rider) =
+            pick_best_candidate(db, &online, pickup, dropoff, surge.batch_detour_limit_km).await?
+        {
+            return Ok(Some(rider));
+        }
+    }
+    Ok(None)
+}
+
 /// Runs a single dispatch attempt for an unassigned `READY` order.
 ///
 /// Returns `Ok(Some(offer_id))` if a new offer was created, or `Ok(None)` if the order is already
@@ -523,6 +545,7 @@ async fn pick_best_candidate(
 /// # Errors
 ///
 /// Returns [`AppError`] on database or Redis failure.
+#[allow(clippy::too_many_lines)]
 pub async fn dispatch_order(
     db: &PgPool,
     redis: &ConnectionManager,
@@ -580,17 +603,31 @@ pub async fn dispatch_order(
         lng: d_lng,
     };
 
-    let mut chosen: Option<Uuid> = None;
-    for radius_km in surge.search_radii_km() {
-        let online =
-            filter_online_geo_candidates(redis, pickup, *radius_km, rider_offline_ms, &excluded)
-                .await?;
-        if let Some(rider) =
-            pick_best_candidate(db, &online, pickup, dropoff, surge.batch_detour_limit_km).await?
-        {
-            chosen = Some(rider);
-            break;
-        }
+    let mut chosen = find_candidate_across_radii(
+        db,
+        redis,
+        surge,
+        pickup,
+        dropoff,
+        rider_offline_ms,
+        &excluded,
+    )
+    .await?;
+
+    // If every nearby rider was already offered and expired/dropped, reset the exclusion set so
+    // the order can be re-offered rather than stalling permanently in READY.
+    if chosen.is_none() && !excluded.is_empty() {
+        let empty = HashSet::new();
+        chosen = find_candidate_across_radii(
+            db,
+            redis,
+            surge,
+            pickup,
+            dropoff,
+            rider_offline_ms,
+            &empty,
+        )
+        .await?;
     }
 
     let Some(rider_id) = chosen else {
@@ -639,20 +676,6 @@ pub async fn dispatch_order(
     Ok(Some(offer_id))
 }
 
-async fn enqueue_order_stream(redis: &ConnectionManager, order_id: Uuid) {
-    let mut conn = redis.clone();
-    if let Err(err) = redis::cmd("XADD")
-        .arg(DISPATCH_STREAM_KEY)
-        .arg("*")
-        .arg("order_id")
-        .arg(order_id.to_string())
-        .query_async::<String>(&mut conn)
-        .await
-    {
-        tracing::warn!(order_id = %order_id, error = %err, "failed to re-enqueue order onto dispatch:stream");
-    }
-}
-
 /// Expires due offers from both Redis ZSET (`dispatch:timeouts`) and PostgreSQL clock, then
 /// re-enqueues affected orders onto `dispatch:stream`.
 ///
@@ -663,9 +686,10 @@ pub async fn sweep_expired_offers(
     db: &PgPool,
     redis: &ConnectionManager,
 ) -> Result<usize, AppError> {
+    static SCRIPT: std::sync::LazyLock<redis::Script> =
+        std::sync::LazyLock::new(|| redis::Script::new(POP_EXPIRED_LUA));
     let mut conn = redis.clone();
-    let script = redis::Script::new(POP_EXPIRED_LUA);
-    let popped: Vec<String> = script
+    let popped: Vec<String> = SCRIPT
         .key(DISPATCH_TIMEOUTS_KEY)
         .arg(now_epoch_ms())
         .arg(100)
@@ -705,7 +729,7 @@ pub async fn sweep_expired_offers(
     let count = expired_orders.len();
     for order_id in expired_orders {
         tracing::info!(order_id = %order_id, "offer expired; re-enqueueing order for dispatch");
-        enqueue_order_stream(redis, order_id).await;
+        let _ = crate::orders::enqueue_dispatch_stream(redis, order_id).await;
     }
 
     Ok(count)
@@ -767,19 +791,41 @@ async fn ensure_consumer_group(redis: &ConnectionManager) {
     }
 }
 
-/// Spawns the Redis Streams dispatch worker (`XREADGROUP`).
+/// Spawns the Redis Streams dispatch worker (`XREADGROUP`) on a dedicated Redis connection so
+/// blocking reads never stall the shared `ConnectionManager`.
 #[must_use]
 pub fn spawn_dispatch_worker(
     db: PgPool,
+    redis_url: String,
     redis: ConnectionManager,
     offer_timeout_ms: u64,
     rider_offline_ms: u64,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let client = match redis::Client::open(redis_url.as_str()) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::error!(error = %err, "invalid Redis URL for dispatch stream worker");
+                return;
+            },
+        };
+
         ensure_consumer_group(&redis).await;
         let consumer = format!("worker-{}", Uuid::new_v4());
-        let mut conn = redis.clone();
+        let conn_cfg =
+            redis::AsyncConnectionConfig::new().set_response_timeout(Some(Duration::from_secs(5)));
+        let mut block_conn = match client
+            .get_multiplexed_async_connection_with_config(&conn_cfg)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to open dedicated Redis connection for dispatch worker");
+                return;
+            },
+        };
+        let mut ack_conn = redis.clone();
 
         loop {
             if shutdown.is_cancelled() {
@@ -800,14 +846,20 @@ pub fn spawn_dispatch_worker(
                 .arg(">");
             let read_res: Result<redis::streams::StreamReadReply, redis::RedisError> = tokio::select! {
                 () = shutdown.cancelled() => break,
-                res = cmd.query_async(&mut conn) => res,
+                res = cmd.query_async(&mut block_conn) => res,
             };
 
             let reply = match read_res {
                 Ok(r) => r,
                 Err(err) => {
-                    tracing::warn!(error = %err, "dispatch XREADGROUP failed");
+                    tracing::warn!(error = %err, "dispatch XREADGROUP failed; reconnecting");
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    if let Ok(c) = client
+                        .get_multiplexed_async_connection_with_config(&conn_cfg)
+                        .await
+                    {
+                        block_conn = c;
+                    }
                     continue;
                 },
             };
@@ -835,7 +887,7 @@ pub fn spawn_dispatch_worker(
                         .arg(DISPATCH_STREAM_KEY)
                         .arg(DISPATCH_GROUP)
                         .arg(&entry.id)
-                        .query_async(&mut conn)
+                        .query_async(&mut ack_conn)
                         .await;
                 }
             }

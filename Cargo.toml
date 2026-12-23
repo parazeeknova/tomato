@@ -3,7 +3,7 @@ resolver = "3"
 members = [".", "tools/repo_hooks"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.103"
 license = "MIT"
@@ -61,7 +61,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.23"
 uuid = { version = "1.30.0", features = ["serde", "v4", "v7"] }
-validator = { version = "0.21.0", features = ["derive"] }
 
 # Auth & cryptography
 hex = "0.4.3"
@@ -214,7 +213,6 @@ utoipa.workspace = true
 utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 uuid.workspace = true
-validator.workspace = true
 
 [dev-dependencies]
 axum-test.workspace = true

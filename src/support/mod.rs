@@ -246,6 +246,13 @@ pub fn render_fallback_answer(reason: DelayReason, facts: &GroundedFacts) -> Str
     }
 }
 
+fn shared_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::Client::builder().timeout(LLM_TIMEOUT).build().ok())
+        .as_ref()
+}
+
 async fn try_llm_answer(
     api_key: &str,
     model: &str,
@@ -253,10 +260,7 @@ async fn try_llm_answer(
     reason: DelayReason,
     facts: &GroundedFacts,
 ) -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(LLM_TIMEOUT)
-        .build()
-        .ok()?;
+    let client = shared_http_client()?;
     let facts_json = serde_json::to_string(facts).ok()?;
     let system_prompt = "You are Tomato Live customer support. Answer strictly using the provided \
         grounded_facts JSON and delay_reason. Never invent ETAs, names, or statuses not present \
@@ -418,17 +422,7 @@ async fn ask_support(
         ));
     }
 
-    let row: Option<OrderRow> = sqlx::query_as(
-        "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
-         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
-         placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
-         FROM orders WHERE id = $1",
-    )
-    .bind(req.order_id)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some(row) = row else {
+    let Some(row) = OrderRow::fetch_by_id(&state.db, req.order_id).await? else {
         return Err(AppError::not_found("Order not found"));
     };
 

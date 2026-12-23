@@ -221,17 +221,7 @@ async fn process_payment_succeeded(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     event: &PaymentWebhookEvent,
 ) -> Result<WebhookResponse, AppError> {
-    let existing: Option<OrderRow> = sqlx::query_as(
-        "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
-         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
-         placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
-         FROM orders WHERE id = $1 FOR UPDATE",
-    )
-    .bind(event.data.order_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let Some(order_row) = existing else {
+    let Some(order_row) = OrderRow::fetch_for_update(&mut *tx, event.data.order_id).await? else {
         return Err(AppError::not_found("Order not found for payment webhook"));
     };
 

@@ -115,10 +115,11 @@ pub async fn check_sliding_window(
     key: &str,
     limit: i64,
 ) -> Result<(bool, i64, i64), AppError> {
+    static SCRIPT: std::sync::LazyLock<redis::Script> =
+        std::sync::LazyLock::new(|| redis::Script::new(SLIDING_WINDOW_LUA));
     let mut conn = redis.clone();
-    let script = redis::Script::new(SLIDING_WINDOW_LUA);
     let member = Uuid::new_v4().to_string();
-    let res: Vec<i64> = script
+    let res: Vec<i64> = SCRIPT
         .key(key)
         .arg(now_epoch_ms())
         .arg(WINDOW_MS)

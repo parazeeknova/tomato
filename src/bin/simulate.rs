@@ -155,6 +155,7 @@ async fn place_pay_ready_order(
     Some((order_id, Instant::now()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rider_loop(
     client: reqwest::Client,
     base_url: String,
@@ -162,6 +163,7 @@ async fn run_rider_loop(
     drop_rate: f64,
     ready_times: Arc<Mutex<std::collections::HashMap<Uuid, Instant>>>,
     stats: Arc<SimStats>,
+    orders_done: Arc<std::sync::atomic::AtomicBool>,
     deadline: Instant,
 ) {
     let mut dropped_seen = std::collections::HashSet::new();
@@ -238,12 +240,16 @@ async fn run_rider_loop(
                 .send()
                 .await;
 
-            let _ = client
+            let picked = client
                 .post(format!("{base_url}/api/orders/{order_id}/status"))
                 .bearer_auth(&rider.token)
                 .json(&json!({ "status": "PICKED_UP" }))
                 .send()
                 .await;
+            if !picked.is_ok_and(|r| r.status().is_success()) {
+                stats.failures.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
 
             let delivered = client
                 .post(format!("{base_url}/api/orders/{order_id}/status"))
@@ -253,12 +259,14 @@ async fn run_rider_loop(
                 .await;
             if delivered.is_ok_and(|r| r.status().is_success()) {
                 stats.orders_delivered.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stats.failures.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        if stats.orders_delivered.load(Ordering::Relaxed)
-            >= stats.orders_ready.load(Ordering::Relaxed)
-            && stats.orders_ready.load(Ordering::Relaxed) > 0
+        if orders_done.load(Ordering::Acquire)
+            && stats.orders_delivered.load(Ordering::Relaxed)
+                >= stats.orders_ready.load(Ordering::Relaxed)
         {
             break;
         }
@@ -313,7 +321,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let stats = Arc::new(SimStats::default());
     let ready_times = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let orders_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(args.duration_secs);
+    let sample_customer = seed.customers.first().cloned();
 
     tracing::info!(
         base_url = %base_url,
@@ -326,6 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     let mut order_handles = Vec::with_capacity(args.orders);
+    let sample_order_id = Arc::new(Mutex::new(None));
     for idx in 0..args.orders {
         let Some(cust) = seed.customers.get(idx % seed.customers.len()).cloned() else {
             continue;
@@ -338,11 +349,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let secret = args.webhook_secret.clone();
         let st = Arc::clone(&stats);
         let rt = Arc::clone(&ready_times);
+        let sample_slot = Arc::clone(&sample_order_id);
         order_handles.push(tokio::spawn(async move {
             if let Some((order_id, t_ready)) =
                 place_pay_ready_order(&c, &url, &secret, &cust, &rest, &st).await
             {
                 rt.lock().await.insert(order_id, t_ready);
+                if idx == 0 {
+                    *sample_slot.lock().await = Some(order_id);
+                }
                 if idx < 5 {
                     let sse_url = format!("{url}/api/orders/{order_id}/track?token={}", cust.token);
                     tokio::spawn(sample_sse_stream(c, sse_url, st, Duration::from_secs(3)));
@@ -360,6 +375,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             drop_rate,
             Arc::clone(&ready_times),
             Arc::clone(&stats),
+            Arc::clone(&orders_done),
             deadline,
         )));
     }
@@ -367,6 +383,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for h in order_handles {
         let _ = h.await;
     }
+    orders_done.store(true, Ordering::Release);
+
+    // Probe surge telemetry and grounded AI support mid-simulation.
+    let surge_ok = client
+        .get(format!("{base_url}/api/dispatch/surge"))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success());
+    let sample_oid = *sample_order_id.lock().await;
+    let support_ok = if let (Some(cust), Some(oid)) = (sample_customer, sample_oid) {
+        client
+            .post(format!("{base_url}/api/support/ask"))
+            .bearer_auth(&cust.token)
+            .json(&json!({ "order_id": oid, "question": "Where is my order?" }))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    } else {
+        false
+    };
+
     for h in rider_handles {
         let _ = h.await;
     }
@@ -389,6 +426,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         dropped,
         delivered,
         sse_events = sse,
+        surge_ok,
+        support_ok,
         failures,
         p50_dispatch_ms = p50,
         p95_dispatch_ms = p95,

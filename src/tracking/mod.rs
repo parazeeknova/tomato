@@ -55,14 +55,19 @@ impl TrackingHub {
         entry.subscribe()
     }
 
+    /// Removes the topic entry if no active receivers remain.
+    pub fn prune_if_empty(&self, order_id: Uuid) {
+        self.channels
+            .remove_if(&order_id, |_, tx| tx.receiver_count() == 0);
+    }
+
     /// Publishes an event payload to all active subscribers for `order_id` and prunes empty topics.
     pub fn publish(&self, order_id: Uuid, payload: String) {
         if let Some(sender) = self.channels.get(&order_id)
             && sender.send(payload).is_err()
         {
             drop(sender);
-            self.channels
-                .remove_if(&order_id, |_, tx| tx.receiver_count() == 0);
+            self.prune_if_empty(order_id);
         }
     }
 
@@ -70,6 +75,19 @@ impl TrackingHub {
     #[must_use]
     pub fn active_topics(&self) -> usize {
         self.channels.len()
+    }
+}
+
+/// RAII guard ensuring an order topic is pruned from [`TrackingHub`] immediately when the last
+/// SSE subscriber disconnects—even if no further events are ever published for that order.
+struct SubscriptionGuard {
+    hub: TrackingHub,
+    order_id: Uuid,
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        self.hub.prune_if_empty(self.order_id);
     }
 }
 
@@ -206,30 +224,26 @@ async fn track_order(
     user: AuthUser,
     AppPath(order_id): AppPath<Uuid>,
 ) -> Result<Response, AppError> {
-    let row: Option<OrderRow> = sqlx::query_as(
-        "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
-         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
-         placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
-         FROM orders WHERE id = $1",
-    )
-    .bind(order_id)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some(row) = row else {
+    let Some(row) = OrderRow::fetch_by_id(&state.db, order_id).await? else {
         return Err(AppError::not_found("Order not found"));
     };
 
     user.require_order_participant(row.customer_id, row.restaurant_id, row.rider_id)?;
 
     // Subscribe BEFORE building the snapshot so no event published concurrently is lost.
+    // Guard drops immediately when the SSE response stream is dropped on client disconnect.
     let rx = state.tracking_hub.subscribe(order_id);
+    let guard = SubscriptionGuard {
+        hub: state.tracking_hub.clone(),
+        order_id,
+    };
     let initial = build_initial_snapshot(&state, &row).await?;
 
     let initial_stream = tokio_stream::once(Ok::<Event, Infallible>(
         Event::default().event("tracking_update").data(initial),
     ));
-    let live_stream = BroadcastStream::new(rx).filter_map(|item| {
+    let live_stream = BroadcastStream::new(rx).filter_map(move |item| {
+        let _keep_alive_guard = &guard;
         item.ok().map(|data| {
             Ok::<Event, Infallible>(Event::default().event("tracking_update").data(data))
         })
@@ -265,18 +279,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn hub_broadcasts_and_prunes_closed_topics() {
+    async fn hub_broadcasts_and_prunes_closed_topics_without_publish() {
         let hub = TrackingHub::new();
         let id = Uuid::new_v4();
         let mut rx = hub.subscribe(id);
+        let guard = SubscriptionGuard {
+            hub: hub.clone(),
+            order_id: id,
+        };
         assert_eq!(hub.active_topics(), 1);
 
         hub.publish(id, "{\"ok\":true}".to_owned());
         let received = rx.recv().await.unwrap();
         assert_eq!(received, "{\"ok\":true}");
 
+        // Dropping receiver + guard prunes immediately even without another publish.
         drop(rx);
-        hub.publish(id, "prune-me".to_owned());
+        drop(guard);
         assert_eq!(hub.active_topics(), 0);
     }
 }

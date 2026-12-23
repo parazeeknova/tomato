@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let dispatch_worker_task = tomato::dispatch::spawn_dispatch_worker(
         state.db.clone(),
+        config.redis_url.clone(),
         state.redis.clone(),
         config.offer_timeout_ms,
         config.rider_offline_ms,

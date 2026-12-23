@@ -1,7 +1,5 @@
 //! Evaluation actor seeding hook (`POST /api/eval/actors`, gated by `ENABLE_EVAL_HOOKS`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -186,13 +184,6 @@ fn random_jitter(center: GeoPoint) -> GeoPoint {
     jitter_coordinate(center, distance_m, bearing_rad)
 }
 
-fn now_epoch_ms() -> i64 {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    i64::try_from(millis).unwrap_or(i64::MAX)
-}
-
 async fn seed_riders_redis(
     redis: &redis::aio::ConnectionManager,
     entries: &[(Uuid, GeoPoint)],
@@ -203,7 +194,7 @@ async fn seed_riders_redis(
 
     // Seed all riders online into Redis in a single pipelined round-trip.
     // Note: GEOADD requires LONGITUDE FIRST, LATITUDE SECOND.
-    let now_ms = now_epoch_ms();
+    let now_ms = crate::locations::now_epoch_ms();
     let mut pipe = redis::pipe();
     for (id, loc) in entries {
         let member = id.to_string();
@@ -220,7 +211,7 @@ async fn seed_riders_redis(
             .arg(&member)
             .ignore();
         pipe.cmd("HSET")
-            .arg(meta_key)
+            .arg(&meta_key)
             .arg("lat")
             .arg(loc.lat)
             .arg("lng")
@@ -232,6 +223,7 @@ async fn seed_riders_redis(
             .arg("updated_at")
             .arg(now_ms)
             .ignore();
+        pipe.cmd("EXPIRE").arg(&meta_key).arg(86_400).ignore();
     }
 
     let mut conn = redis.clone();

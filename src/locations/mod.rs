@@ -461,6 +461,7 @@ async fn update_location(
         .arg("updated_at")
         .arg(now_ms)
         .ignore();
+    pipe.cmd("EXPIRE").arg(&meta_key).arg(86_400).ignore();
 
     let mut conn = state.redis.clone();
     pipe.query_async::<()>(&mut conn).await?;

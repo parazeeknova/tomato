@@ -77,10 +77,18 @@ pub async fn publish_tracking_event(redis: &redis::aio::ConnectionManager, order
     }
 }
 
-async fn enqueue_dispatch_stream(redis: &redis::aio::ConnectionManager, order_id: Uuid) -> bool {
+/// Enqueues an order onto `dispatch:stream` (bounded with `MAXLEN ~ 10000` so stream memory stays
+/// bounded under sustained traffic). Returns `true` if `XADD` succeeded.
+pub async fn enqueue_dispatch_stream(
+    redis: &redis::aio::ConnectionManager,
+    order_id: Uuid,
+) -> bool {
     let mut conn = redis.clone();
     if let Err(err) = redis::cmd("XADD")
         .arg("dispatch:stream")
+        .arg("MAXLEN")
+        .arg("~")
+        .arg(10_000)
         .arg("*")
         .arg("order_id")
         .arg(order_id.to_string())
@@ -406,17 +414,7 @@ async fn get_order(
     user: AuthUser,
     AppPath(id): AppPath<Uuid>,
 ) -> Result<Json<OrderResponse>, AppError> {
-    let row: Option<OrderRow> = sqlx::query_as(
-        "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
-         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
-         placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
-         FROM orders WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some(row) = row else {
+    let Some(row) = OrderRow::fetch_by_id(&state.db, id).await? else {
         return Err(AppError::not_found("Order not found"));
     };
 
@@ -479,17 +477,7 @@ async fn update_order_status(
         .await?;
     }
 
-    let row: Option<OrderRow> = sqlx::query_as(
-        "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
-         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
-         placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
-         FROM orders WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let Some(row) = row else {
+    let Some(row) = OrderRow::fetch_for_update(&mut *tx, id).await? else {
         return Err(AppError::not_found("Order not found"));
     };
 
