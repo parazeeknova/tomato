@@ -253,6 +253,46 @@ fn shared_http_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
+fn support_tool_definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "get_order_state",
+                "description": "Returns authoritative order status, payment status, timestamps, and elapsed time in current state.",
+                "parameters": { "type": "object", "properties": { "order_id": { "type": "string" } }, "required": ["order_id"] }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_live_tracking",
+                "description": "Returns assigned rider ID, ping age, online state, remaining distance, and rolling ETA seconds.",
+                "parameters": { "type": "object", "properties": { "order_id": { "type": "string" } }, "required": ["order_id"] }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_dispatch_telemetry",
+                "description": "Returns total dispatch offers, expired offers, and whether an active pending offer exists.",
+                "parameters": { "type": "object", "properties": { "order_id": { "type": "string" } }, "required": ["order_id"] }
+            }
+        }
+    ])
+}
+
+fn execute_support_tool(name: &str, facts: &GroundedFacts) -> Value {
+    match name {
+        "get_order_state" => serde_json::to_value(&facts.order_state).unwrap_or_default(),
+        "get_live_tracking" => serde_json::to_value(&facts.live_tracking).unwrap_or_default(),
+        "get_dispatch_telemetry" => {
+            serde_json::to_value(&facts.dispatch_telemetry).unwrap_or_default()
+        },
+        _ => json!({ "error": "unknown_tool" }),
+    }
+}
+
 async fn try_llm_answer(
     api_key: &str,
     model: &str,
@@ -261,46 +301,78 @@ async fn try_llm_answer(
     facts: &GroundedFacts,
 ) -> Option<String> {
     let client = shared_http_client()?;
-    let facts_json = serde_json::to_string(facts).ok()?;
-    let system_prompt = "You are Tomato Live customer support. Answer strictly using the provided \
-        grounded_facts JSON and delay_reason. Never invent ETAs, names, or statuses not present \
-        in the facts. Keep answers concise (1-3 sentences).";
+    let tools = support_tool_definitions();
+    let system_prompt = "You are Tomato Live customer support. Always call the provided read-only \
+        tools (get_order_state, get_live_tracking, get_dispatch_telemetry) before answering. \
+        Answer strictly from tool outputs and delay_reason. Never invent ETAs, names, or statuses. \
+        Keep answers concise (1-3 sentences).";
 
-    let body = json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            {
-                "role": "user",
-                "content": format!(
-                    "Question: {question}\ndelay_reason: {reason}\ngrounded_facts: {facts_json}"
-                )
+    let mut messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Order ID: {}\nClassified delay_reason: {reason}\nQuestion: {question}",
+                facts.order_state.order_id
+            )
+        }),
+    ];
+
+    for _step in 0..3 {
+        let body = json!({
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0.1
+        });
+        let resp = client
+            .post(DEFAULT_LLM_ENDPOINT)
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+        let payload: Value = resp.json().await.ok()?;
+        let message = payload
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c0| c0.get("message"))?;
+
+        if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array)
+            && !tool_calls.is_empty()
+        {
+            messages.push(message.clone());
+            for call in tool_calls {
+                let call_id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+                let fn_name = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let output = execute_support_tool(fn_name, facts);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": output.to_string()
+                }));
             }
-        ],
-        "temperature": 0.1
-    });
+            continue;
+        }
 
-    let resp = client
-        .post(DEFAULT_LLM_ENDPOINT)
-        .bearer_auth(api_key)
-        .json(&body)
-        .send()
-        .await
-        .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
+        return message
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     }
-    let payload: Value = resp.json().await.ok()?;
-    payload
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c0| c0.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+
+    None
 }
 
 async fn collect_grounded_facts(

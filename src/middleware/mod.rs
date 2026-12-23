@@ -82,27 +82,36 @@ pub fn classify_rate_bucket(method: &Method, path: &str) -> (&'static str, i64) 
     }
 }
 
-fn actor_key_from_request(req: &Request, jwt_secret: &str) -> String {
+fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crate::auth::Claims>) {
+    // Match AuthUser anti-smuggling semantics: never fall back to ?token= when Authorization is
+    // present.
     let maybe_token = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| extract_token_from_header(raw).ok())
-        .or_else(|| extract_token_from_query(req.uri().query()).ok().flatten());
+        .map_or_else(
+            || extract_token_from_query(req.uri().query()).ok().flatten(),
+            |val| {
+                val.to_str()
+                    .ok()
+                    .and_then(|raw| extract_token_from_header(raw).ok())
+            },
+        );
 
     if let Some(tok) = maybe_token
         && let Ok(claims) = verify_token(tok, jwt_secret)
     {
-        return format!("actor:{}", claims.sub);
+        return (format!("actor:{}", claims.sub), Some(claims));
     }
 
-    req.headers()
+    let key = req
+        .headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| "anon".to_owned(), |ip| format!("ip:{ip}"))
+        .map_or_else(|| "anon".to_owned(), |ip| format!("ip:{ip}"));
+    (key, None)
 }
 
 /// Executes one sliding-window check in Redis.
@@ -144,14 +153,17 @@ fn attach_limit_headers(headers: &mut axum::http::HeaderMap, limit: i64, remaini
 }
 
 /// Axum middleware enforcing Redis Lua actor-keyed sliding-window rate limits.
-pub async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn rate_limit(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if is_exempt_path(path) {
         return next.run(req).await;
     }
 
     let (bucket, limit) = classify_rate_bucket(req.method(), path);
-    let actor = actor_key_from_request(&req, &state.config.jwt_secret);
+    let (actor, maybe_claims) = actor_key_and_claims(&req, &state.config.jwt_secret);
+    if let Some(claims) = maybe_claims {
+        req.extensions_mut().insert(claims);
+    }
     let redis_key = format!("rl:{bucket}:{actor}");
 
     let (allowed, remaining, retry_after) = match check_sliding_window(

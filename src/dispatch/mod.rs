@@ -87,14 +87,10 @@ pub struct AcceptOfferResponse {
 ///
 /// Returns [`AppError`] on database failure.
 pub async fn compute_surge_snapshot(db: &PgPool) -> Result<SurgeSnapshot, AppError> {
-    let unassigned_ready: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL",
-    )
-    .fetch_one(db)
-    .await?;
-
-    let free_slots: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(GREATEST(capacity - active_order_count, 0)), 0)::BIGINT FROM riders",
+    let (unassigned_ready, free_slots): (i64, i64) = sqlx::query_as(
+        "SELECT \
+            (SELECT COUNT(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL), \
+            (SELECT COALESCE(SUM(GREATEST(capacity - active_order_count, 0)), 0)::BIGINT FROM riders)",
     )
     .fetch_one(db)
     .await?;
@@ -568,30 +564,26 @@ pub async fn dispatch_order(
         return Ok(None);
     }
 
-    // Skip if an unexpired PENDING offer already exists for this order.
-    let has_pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING' AND expires_at > NOW())",
+    let offer_history: Vec<(Uuid, i32, bool)> = sqlx::query_as(
+        "SELECT rider_id, attempt_number, (status = 'PENDING' AND expires_at > NOW()) AS is_fresh \
+         FROM dispatch_offers WHERE order_id = $1",
     )
     .bind(order_id)
-    .fetch_one(db)
+    .fetch_all(db)
     .await?;
-    if has_pending {
-        return Ok(None);
+
+    let mut excluded: HashSet<Uuid> = HashSet::with_capacity(offer_history.len());
+    let mut max_attempt = 0_i32;
+    for (prev_rider, attempt, is_fresh) in offer_history {
+        if is_fresh {
+            return Ok(None);
+        }
+        excluded.insert(prev_rider);
+        if attempt > max_attempt {
+            max_attempt = attempt;
+        }
     }
-
-    let previous_riders: Vec<Uuid> =
-        sqlx::query_scalar("SELECT DISTINCT rider_id FROM dispatch_offers WHERE order_id = $1")
-            .bind(order_id)
-            .fetch_all(db)
-            .await?;
-    let excluded: HashSet<Uuid> = previous_riders.into_iter().collect();
-
-    let attempt_number: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM dispatch_offers WHERE order_id = $1",
-    )
-    .bind(order_id)
-    .fetch_one(db)
-    .await?;
+    let attempt_number = max_attempt.saturating_add(1);
 
     let surge = compute_surge_snapshot(db).await?;
     let pickup = GeoPoint {
@@ -921,13 +913,15 @@ pub fn spawn_timeout_sweeper(
     })
 }
 
-/// Spawns the 5s dispatch reconciliation sweeper task.
+/// Spawns the dispatch reconciliation sweeper waking immediately when a rider releases a slot
+/// (via `dispatch_wake`) or every 5 seconds as a safety net.
 #[must_use]
 pub fn spawn_reconciler(
     db: PgPool,
     redis: ConnectionManager,
     offer_timeout_ms: u64,
     rider_offline_ms: u64,
+    dispatch_wake: std::sync::Arc<tokio::sync::Notify>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -938,6 +932,14 @@ pub fn spawn_reconciler(
                 () = shutdown.cancelled() => {
                     tracing::debug!("dispatch reconciler stopped");
                     break;
+                }
+                () = dispatch_wake.notified() => {
+                    if let Err(err) =
+                        reconcile_unassigned_orders(&db, &redis, offer_timeout_ms, rider_offline_ms)
+                            .await
+                    {
+                        tracing::warn!(error = %err, "dispatch wake reconcile failed");
+                    }
                 }
                 _ = tick.tick() => {
                     if let Err(err) =

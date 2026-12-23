@@ -44,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         state.redis.clone(),
         config.offer_timeout_ms,
         config.rider_offline_ms,
+        state.dispatch_wake.clone(),
         shutdown.clone(),
     );
     let tracking_pubsub_task = tomato::tracking::spawn_pubsub_multiplexer(

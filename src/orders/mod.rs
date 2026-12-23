@@ -594,6 +594,9 @@ async fn update_order_status(
         dispatch_event_id,
     )
     .await;
+    if release_rider {
+        state.dispatch_wake.notify_one();
+    }
 
     Ok(Json(order))
 }

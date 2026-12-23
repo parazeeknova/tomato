@@ -570,6 +570,7 @@ impl MatrixHandle {
             db: self.db.clone(),
             redis: self.redis.clone(),
             tracking_hub: tomato::tracking::TrackingHub::new(),
+            dispatch_wake: Arc::new(tokio::sync::Notify::new()),
         })
     }
 }

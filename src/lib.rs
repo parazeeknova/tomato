@@ -52,6 +52,8 @@ pub struct AppState {
     pub redis: ConnectionManager,
     /// Shared in-memory SSE fan-out hub fed by one Redis `PSUBSCRIBE` connection.
     pub tracking_hub: tracking::TrackingHub,
+    /// Signal waking the dispatch reconciler immediately when a rider frees a capacity slot.
+    pub dispatch_wake: Arc<tokio::sync::Notify>,
 }
 
 impl fmt::Debug for AppState {
@@ -71,7 +73,7 @@ impl fmt::Debug for AppState {
 /// Returns [`AppError`] if connecting to either store or running migrations fails.
 pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError> {
     let db = PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections(32)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
         .await
@@ -106,6 +108,7 @@ pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError>
         db,
         redis,
         tracking_hub: tracking::TrackingHub::new(),
+        dispatch_wake: Arc::new(tokio::sync::Notify::new()),
     })
 }
 
@@ -239,6 +242,7 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .merge(Scalar::with_url("/docs", api))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::rate_limit,

@@ -130,9 +130,16 @@ All errors use a single envelope:
 | `GET /api/riders/{id}/offers` | `rider` (self), `admin` | Active non-expired dispatch offers |
 | `POST /api/riders/{id}/offers/{offer_id}/accept` | `rider` (self), `admin` | Lock-ordered atomic offer acceptance |
 | `POST /api/payments/webhook` | HMAC (`X-Signature`) | Raw-body verified & deduplicated payment webhook |
-| `POST /api/support/ask` | Owner / Assigned / `admin` | Grounded Meta Muse Ember 1.1 Q&A + `delay_reason` |
-| `GET /api/ops/surge` | `admin` | Live demand/supply ratio & surge state |
-| `POST /api/eval/actors` | Eval hook | Seeds actors + JWTs near `{lat, lng}` |
+| `POST /api/support/ask` | Owner / Assigned / `admin` | Grounded Meta Muse Ember 1.1 tool-calling Q&A + `delay_reason` |
+| `GET /api/dispatch/surge` | Public | Live demand/supply ratio & surge state |
+| `POST /api/eval/actors` | Eval hook (`ENABLE_EVAL_HOOKS`) | Seeds actors + JWTs near `{lat, lng}` |
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Automated Test Hooks & SSE Contract
+
+- **`POST /api/eval/actors`** (404 unless `ENABLE_EVAL_HOOKS=true`): accepts `{"riders", "restaurants", "customers", "near": {"lat", "lng"}, "rider_capacity"}` and returns `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}` with riders seeded online in Redis GEO + heartbeat.
+- **`GET /api/riders/{id}/offers`**: returns `{"offers": [{"offer_id", "order_id"}]}` (strictly `PENDING` and unexpired).
+- **`POST /api/payments/webhook`**: verifies `X-Signature: t=<unix_sec>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` over raw bytes with ±300s replay window (default secret `whsec_aiopen_r2_test`).
+- **`GET /api/orders/{id}/track` (SSE)**: accepts `Authorization: Bearer <jwt>` or `?token=<jwt>`, streams `event: tracking_update` JSON frames (`event_type`, `order_id`, `status`, `payment_status`, `rider_id`, `rider_location`, `speed_kmh`, `eta_seconds`, `timestamp`) with an immediate snapshot and 15s keep-alive comments.
 
 ---
 

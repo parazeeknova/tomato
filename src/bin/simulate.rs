@@ -270,7 +270,7 @@ async fn run_rider_loop(
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
 
