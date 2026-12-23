@@ -79,7 +79,63 @@ pub enum AppError {
 }
 
 impl AppError {
+    /// Constructs a `400 Bad Request` error with an empty details object.
+    #[must_use]
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self::BadRequest {
+            code,
+            message: message.into(),
+            details: json!({}),
+        }
+    }
+
+    /// Constructs a `401 Unauthorized` error.
+    #[must_use]
+    pub fn unauthorized(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Unauthorized {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a `403 Forbidden` error.
+    #[must_use]
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden {
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a `404 Not Found` error.
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::NotFound {
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a `500 Internal Server Error` wrapping any thread-safe error.
+    #[must_use]
+    pub fn internal(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Internal(Box::new(err))
+    }
+
     /// Returns the HTTP status code and wire-level error envelope fields.
+    #[must_use]
+    pub fn into_envelope(self) -> (StatusCode, ErrorEnvelope) {
+        let (status, code, message, details) = self.parts();
+        (
+            status,
+            ErrorEnvelope {
+                error: ErrorBody {
+                    code: code.to_owned(),
+                    message,
+                    details,
+                },
+            },
+        )
+    }
+
     fn parts(&self) -> (StatusCode, &'static str, String, Value) {
         match self {
             Self::BadRequest {
@@ -131,16 +187,23 @@ impl AppError {
     }
 }
 
+impl From<sqlx::Error> for AppError {
+    fn from(err: sqlx::Error) -> Self {
+        tracing::error!(error = %err, "database error");
+        Self::internal(err)
+    }
+}
+
+impl From<redis::RedisError> for AppError {
+    fn from(err: redis::RedisError) -> Self {
+        tracing::error!(error = %err, "redis error");
+        Self::internal(err)
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, code, message, details) = self.parts();
-        let envelope = ErrorEnvelope {
-            error: ErrorBody {
-                code: code.to_owned(),
-                message,
-                details,
-            },
-        };
+        let (status, envelope) = self.into_envelope();
         (status, Json(envelope)).into_response()
     }
 }
@@ -161,5 +224,14 @@ mod tests {
         assert_eq!(code, "INVALID_STATE_TRANSITION");
         assert!(message.contains("DELIVERED"));
         assert_eq!(details["from"], "DELIVERED");
+    }
+
+    #[test]
+    fn internal_error_never_leaks_raw_error_details() {
+        let err = AppError::internal(std::io::Error::other("secret postgres password leak"));
+        let (status, envelope) = err.into_envelope();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(envelope.error.code, "INTERNAL_ERROR");
+        assert!(!envelope.error.message.contains("secret"));
     }
 }
