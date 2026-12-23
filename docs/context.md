@@ -1,6 +1,8 @@
 # CONTEXT.md — Master Build Specification (Tomato Live)
 
-Build the complete **Tomato Live** backend from scratch in Rust according to this specification and `AGENTS.md`. Do not skip any mandatory requirement, test hook, concurrency invariant, or bonus feature.
+> **Docs:** [README](../.github/README.md) · [Architecture](./architecture.md) · **Master Spec** · [Engineering Rules](../AGENTS.md)
+
+Build the complete **Tomato Live** backend from scratch in Rust according to this specification and [`AGENTS.md`](../AGENTS.md). Do not skip any mandatory requirement, test hook, concurrency invariant, or bonus feature.
 
 ## 1. Tech Stack (Locked)
 
@@ -10,8 +12,9 @@ Build the complete **Tomato Live** backend from scratch in Rust according to thi
 - **Cache / Geo / Queue / PubSub:** Redis 8.6 (`redis:8.6-alpine`), `redis` crate (`tokio-comp`, `connection-manager`, `streams`)
 - **Auth & Crypto:** `jsonwebtoken` (HS256), `hmac`, `sha2`, `hex`, `subtle` (`ConstantTimeEq`)
 - **Validation & Errors:** `validator`, `thiserror`, `serde`, `serde_json`
-- **Observability:** `tracing`, `tracing-subscriber` (JSON), optional `tracing-opentelemetry` + `opentelemetry-otlp` (enabled only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set)
-- **HTTP Client (AI & Simulator):** `reqwest` (`json`, `rustls-tls`)
+- **AI Support Model:** Meta **Muse Ember 1.1** (`muse-ember-1.1`) with deterministic fallback
+- **Observability:** `tracing`, `tracing-subscriber` (colored `pretty`/`compact` in dev, `json` in prod), `sysinfo` CPU/memory collector, `metrics` + `metrics-exporter-prometheus` (`GET /metrics`), optional `tracing-opentelemetry` + `opentelemetry-otlp` traces & metrics (enabled via `--features otel` when `OTEL_EXPORTER_OTLP_ENDPOINT` is set)
+- **HTTP Client (AI & Simulator):** `reqwest` (`json`, `rustls`)
 - **Concurrency Helpers:** `dashmap`, `tokio-util` (`CancellationToken`), `tokio-stream`
 - **Testing:** `cargo-nextest`, `axum-test`, `rstest`, `testcontainers`, `testcontainers-modules` (`postgres`, `redis`)
 - **Builds:** `cargo-forge` compatible + `cargo-chef` multi-stage `Dockerfile` (`SQLX_OFFLINE=true`)

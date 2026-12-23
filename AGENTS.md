@@ -1,10 +1,20 @@
 # AGENTS.md
 
+> **Docs:** [README](.github/README.md) · [Architecture](docs/architecture.md) · [Master Spec](docs/context.md) · **Engineering Rules**
+
 Strict engineering standards for all code written in this repository. Follow every rule without exception.
 
 ## 1. Repository Layout
 
 ```text
+├── .github/
+│   ├── README.md               # Main repository landing page
+│   └── workflows/
+│       ├── ci.yml              # Parallel cached PR/dev CI checks
+│       └── publish_image.yml   # GHCR container build & push on merge to main
+├── docs/
+│   ├── architecture.md         # Architecture, locking, dispatch, SSE, ETA
+│   └── context.md              # Master build specification & test matrix
 ├── Cargo.toml                  # Workspace manifest + pinned latest deps + strict [workspace.lints]
 ├── VERSION                     # Current repo version (auto-bumped per commit)
 ├── rust-toolchain.toml         # Pinned nightly channel + required components
@@ -33,7 +43,7 @@ Strict engineering standards for all code written in this repository. Follow eve
 │   ├── lib.rs                  # Router builder (shared with integration tests)
 │   ├── config.rs               # Typed layered env config (process > .env > .env.development)
 │   ├── error.rs                # Unified AppError -> JSON envelope IntoResponse
-│   ├── telemetry.rs            # tracing JSON + optional OTel OTLP layer
+│   ├── telemetry.rs            # Colored dev / JSON prod logs, sysinfo metrics, /metrics, OTel OTLP
 │   ├── auth/                   # JWT issue/verify, Role enum, AuthUser extractor
 │   ├── eval/                   # POST /api/eval/actors (gated by ENABLE_EVAL_HOOKS)
 │   ├── orders/                 # State machine, idempotency, CRUD routes
@@ -41,7 +51,7 @@ Strict engineering standards for all code written in this repository. Follow eve
 │   ├── locations/              # Redis GEO/heartbeat pipeline + offline sweeper
 │   ├── dispatch/               # Streams worker, ZSET timeout sweeper, batching, surge
 │   ├── tracking/               # SSE handler, PSUBSCRIBE multiplexer, ETA calculator
-│   ├── support/                # Grounded tool-calling agent + delay classifier
+│   ├── support/                # Grounded Meta Muse Ember 1.1 agent + delay classifier
 │   ├── middleware/             # Redis Lua actor-keyed rate limiter
 │   └── bin/
 │       └── simulate.rs         # 100-rider / 300-order concurrency simulator
@@ -158,3 +168,16 @@ Which executes:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 3. `cargo nextest run` (or `cargo test --workspace`)
+
+## 13. Observability & AI Model Standards
+
+- **Dev logs:** Default to colored `pretty` logs (`LOG_FORMAT=pretty`) in development/test and structured JSON (`LOG_FORMAT=json`) in production (`LOG_FORMAT=compact` also supported).
+- **Runtime metrics:** Supervised `sysinfo` task samples process CPU %, RSS/virtual memory, system memory, and uptime every 5s (logging a snapshot every `METRICS_LOG_INTERVAL_SECS` seconds when `> 0`), exposed at `GET /metrics` alongside HTTP request count, latency histogram, and in-flight gauge.
+- **OpenTelemetry:** Build with `--features otel` and set `OTEL_EXPORTER_OTLP_ENDPOINT` to export OTLP gRPC traces & metrics (`0.33.1`). Providers are gracefully flushed on shutdown via `TelemetryGuard::shutdown()`.
+- **AI Support Model:** Defaults to **Meta Muse Ember 1.1** (`muse-ember-1.1`). Always preserve the deterministic ops delay classifier and fallback renderer when `LLM_API_KEY` is unset or upstream fails.
+
+## 14. Branching, CI & Container Registry
+
+- All ongoing development happens on **`dev`** and merges into **`main`** via Pull Request (`main` should be protected against direct pushes).
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs 5 parallel, cached, non-overlapping jobs on PRs to `main` and pushes to `dev`: `static_checks`, `clippy`, `test_unit`, `test_integration`, and `security`.
+- [`.github/workflows/publish_image.yml`](.github/workflows/publish_image.yml) builds and publishes `ghcr.io/parazeeknova/tomato` (`v<VERSION>`, `sha-<short>`, `latest`) on merges to `main` using Buildx GHA layer caching.

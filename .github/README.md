@@ -1,0 +1,173 @@
+# Tomato Live
+
+[![CI](https://github.com/parazeeknova/tomato/actions/workflows/ci.yml/badge.svg)](https://github.com/parazeeknova/tomato/actions/workflows/ci.yml)
+[![Container](https://img.shields.io/badge/ghcr.io-tomato-blue?logo=docker)](https://github.com/parazeeknova/tomato/pkgs/container/tomato)
+[![Rust](https://img.shields.io/badge/rust-nightly%20%7C%20edition%202024-orange?logo=rust)](../rust-toolchain.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](../LICENSE)
+
+**Tomato Live** is a high-concurrency food-delivery order dispatch and live tracking backend written in **Rust** (Edition 2024, Axum 0.8). It is engineered for **50,000+ orders/day** in a single city with strict ACID dispatch guarantees—zero double assignments, hard rider capacity enforcement, sub-second geospatial matching, multiplexed real-time SSE tracking with rolling ETAs, signed payment webhooks, runtime observability (colored dev logs, CPU/RAM metrics, Prometheus `/metrics`, OpenTelemetry OTLP), and grounded AI customer support powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`).
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    Client["Customers / Restaurants / Riders"] -->|HTTP / SSE| API["tomato_server (Axum 0.8)"]
+    Webhook["Payment Provider (HMAC)"] -->|POST /api/payments/webhook| API
+
+    API -->|ACID locks & idempotency| PG["PostgreSQL 19"]
+    API -->|GEO / Heartbeat / Streams / Rate Limit| Redis["Redis 8.6"]
+    API -->|Tool-grounded Q&A| AI["Meta Muse Ember 1.1"]
+
+    subgraph Workers["Supervised Tokio Workers"]
+        Dispatch["Dispatch Consumer (XREADGROUP)"]
+        Timeouts["Timeout Sweeper (500ms)"]
+        Offline["Offline Sweeper (5s)"]
+        Reconciler["Reconciler (5s)"]
+        PubSub["Single PSUBSCRIBE Multiplexer"]
+        Metrics["Runtime Metrics (sysinfo)"]
+    end
+
+    API --- Workers
+    Workers --> PG
+    Workers --> Redis
+    API -->|/metrics & OTLP| Obs["Prometheus / OTel Collector"]
+```
+
+---
+
+## Core Capabilities
+
+- **Zero Double Assignment & Capacity Safety** — Canonical lock ordering (`dispatch_offers` → `orders` → `riders`), `FOR UPDATE` expiry checks on the database clock, and PostgreSQL partial unique indexes (`uniq_accepted_offer_per_order`, `uniq_pending_offer_per_order`).
+- **PostgreSQL 19 Idempotency** — Atomic `INSERT ... ON CONFLICT ... DO SELECT FOR UPDATE` idempotency keys for `POST /api/orders` with SHA-256 request body hashing.
+- **High-Frequency Geospatial Dispatch** — Rider GPS pings write only to Redis (`GEOADD` + `ZADD` + `HSET` in a single pipeline) and never touch Postgres. Two-layer 60-second offline detection filters stale riders instantly at dispatch time and sweeps them every 5 seconds.
+- **Async Dispatch & Resilience** — Redis Streams (`XREADGROUP`) dispatch consumer with progressive radius expansion (`3 → 6 → 12 → 25 km`), 30-second offer timeout cascades, route-aware batching (up to 2 orders/rider), and surge-aware prioritization.
+- **Multiplexed Live Tracking (SSE)** — Hundreds of SSE subscribers share a single Redis `PSUBSCRIBE order:track:*` connection fanned out through an in-memory `DashMap<Uuid, broadcast::Sender<_>>`, emitting phase-aware rolling ETAs.
+- **Signed Payment Webhooks** — Verifies HMAC-SHA256 over raw request bytes with constant-time comparison, 300-second replay window checks, and idempotent event deduplication.
+- **Grounded AI Support (`muse-ember-1.1`)** — Read-only tool-calling agent powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`) paired with a deterministic ops delay classifier (`ON_TIME`, `PAYMENT_PENDING`, `NO_RIDER_AVAILABLE`, `RIDER_OFFLINE`, etc.) and deterministic fallback so answers never hallucinate.
+- **Dev-Friendly Logs, Metrics & OpenTelemetry** — Colored multi-line `pretty` logs in development (`tracing-subscriber` + ANSI), compact or structured JSON logs in production, automatic HTTP latency/counter/in-flight middleware, live process CPU & memory snapshots via `sysinfo`, Prometheus exposition at `GET /metrics`, and optional OpenTelemetry OTLP traces & metrics export (`--features otel`).
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| **HTTP / SSE / OpenAPI** | Rust (Nightly, Edition 2024), Axum 0.8, Tower-HTTP, `utoipa` + Scalar (`/docs`) |
+| **Primary Store** | PostgreSQL 19 (`postgres:19-alpine`) + `sqlx` |
+| **Geo / Streams / PubSub / Rate Limit** | Redis 8.6 (`redis:8.6-alpine`) + Lua scripts |
+| **AI Support** | **Meta Muse Ember 1.1** (`muse-ember-1.1`) with deterministic fallback |
+| **Observability** | `tracing` (colored dev / JSON prod), `sysinfo` CPU/RAM, Prometheus `/metrics`, OpenTelemetry OTLP (`0.33.1`) |
+| **Testing & Load** | `cargo-nextest`, `axum-test`, `rstest`, Testcontainers (`postgres:19-alpine`, `redis:8.6-alpine`), custom Rust simulator |
+| **Dev Tooling & Builds** | Nix flake + `direnv`, `just`, `bacon`, `wild`/`mold`, `sccache`, `cargo-deny`, `taplo`, `cargo-forge`, `cargo-chef` |
+| **CI/CD & Registry** | GitHub Actions (parallel cached PR checks) + GHCR (`ghcr.io/parazeeknova/tomato`) |
+
+---
+
+## Quick Start
+
+### 1. Clone & Install Cached Git Hooks
+```bash
+git clone https://github.com/parazeeknova/tomato.git
+cd tomato
+./scripts/install_hooks.sh   # or: just setup_hooks
+```
+Hooks validate `snake_case` filenames, enforce `<type>[<SCOPE>]: <summary>` commit headers, run content-cached `rustfmt` / `clippy` / unit tests, and auto-bump the repo version (`0.0.1` → … → `0.0.9` → `0.1.0` → … → `1.0.0`).
+
+### 2. Enter Dev Environment (Optional Nix + direnv)
+```bash
+direnv allow      # loads flake.nix nightly toolchain, wild/mold, sccache, and layered dev defaults
+```
+
+### 3. Run Locally or with Docker Compose
+```bash
+# Full stack (PostgreSQL 19 + Redis 8.6 + API)
+just dev_stack
+
+# Or start dependencies only and run with colored dev logs + metrics snapshots
+just dev_up
+just migrate
+just run
+```
+
+Once running:
+- **Health:** `http://localhost:8080/health`
+- **Interactive OpenAPI Docs (Scalar):** `http://localhost:8080/docs`
+- **OpenAPI JSON Spec:** `http://localhost:8080/openapi.json`
+- **Prometheus Metrics:** `http://localhost:8080/metrics`
+
+---
+
+## API Overview
+
+All errors use a single envelope:
+```json
+{
+  "error": {
+    "code": "INVALID_STATE_TRANSITION",
+    "message": "Cannot transition order from DELIVERED to CANCELLED",
+    "details": {}
+  }
+}
+```
+
+| Method & Path | Role / Auth | Purpose |
+|---|---|---|
+| `GET /health` | Public | Liveness & service metadata |
+| `GET /metrics` | Public | Prometheus runtime & HTTP metrics |
+| `GET /docs` | Public | Scalar interactive OpenAPI UI |
+| `POST /api/orders` | `customer`, `admin` | Idempotent order creation (`Idempotency-Key`) |
+| `GET /api/orders/{id}` | Owner / Assigned / `admin` | Order details, status, and timestamps |
+| `POST /api/orders/{id}/status` | `restaurant`, `rider`, `admin` | Guarded state transitions |
+| `GET /api/orders/{id}/track` | Owner / Assigned / `admin` | Live SSE stream (`tracking_update` + rolling ETA) |
+| `POST /api/riders/{id}/location` | `rider` (self), `admin` | High-frequency GPS ping (Redis pipeline only) |
+| `GET /api/riders/{id}/offers` | `rider` (self), `admin` | Active non-expired dispatch offers |
+| `POST /api/riders/{id}/offers/{offer_id}/accept` | `rider` (self), `admin` | Lock-ordered atomic offer acceptance |
+| `POST /api/payments/webhook` | HMAC (`X-Signature`) | Raw-body verified & deduplicated payment webhook |
+| `POST /api/support/ask` | Owner / Assigned / `admin` | Grounded Meta Muse Ember 1.1 Q&A + `delay_reason` |
+| `GET /api/ops/surge` | `admin` | Live demand/supply ratio & surge state |
+| `POST /api/eval/actors` | Eval hook | Seeds actors + JWTs near `{lat, lng}` |
+
+---
+
+## Verification & Load Testing
+
+```bash
+# Format, strict Clippy (--all-features), unit + Testcontainers integration tests
+just check
+
+# Unit tests only / integration tests only
+just test_unit
+just test_integration
+
+# Supply-chain check
+just deny
+
+# 100-rider / 300-order concurrency simulator
+just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-secs 120
+```
+
+---
+
+## Branching, CI & Container Publishing
+
+- **Workflow:** Develop on `dev` → open a Pull Request to `main` (direct pushes to `main` restricted by branch protection).
+- **PR / `dev` CI ([`ci.yml`](./workflows/ci.yml)):** Runs 5 cached, parallel, non-overlapping jobs:
+  1. `static_checks` — `rustfmt --check`, `taplo fmt --check`, and PR commit format validation
+  2. `clippy` — `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  3. `test_unit` — `cargo nextest run --workspace --profile unit`
+  4. `test_integration` — Testcontainers (`postgres:19-alpine` + `redis:8.6-alpine`)
+  5. `security` — `cargo-deny` advisories, licenses, bans, and sources
+- **Release Image ([`publish_image.yml`](./workflows/publish_image.yml)):** On merge to `main`, builds with `docker/build-push-action` + GHA Buildx cache and publishes to **`ghcr.io/parazeeknova/tomato`** tagged with `v<VERSION>`, `sha-<commit>`, and `latest`.
+
+---
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| **[Architecture](../docs/architecture.md)** | Storage split, lock ordering, PG19 idempotency, Redis Streams dispatch, SSE multiplexing, ETA math, and bonus subsystems |
+| **[Master Specification](../docs/context.md)** | Full API contracts, database schema, milestone specs, and integration test matrix |
+| **[Engineering Rules (`AGENTS.md`)](../AGENTS.md)** | Strict Rust/Clippy rules, naming conventions, commit format, cached hooks, observability, and CI standards |
+| **[License](../LICENSE)** | MIT License |

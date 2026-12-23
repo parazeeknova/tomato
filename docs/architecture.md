@@ -1,6 +1,8 @@
 # Architecture
 
-Tomato Live is a **modular monolith** packaged as a single Rust binary (`tomato-server`) running an Axum HTTP/SSE server alongside supervised Tokio background workers (dispatch consumer, offer-timeout sweeper, offline-rider sweeper, dispatch reconciler, and Redis Pub/Sub SSE multiplexer).
+> **Docs:** [README](../.github/README.md) · **Architecture** · [Master Spec](./context.md) · [Engineering Rules](../AGENTS.md)
+
+Tomato Live is a **modular monolith** packaged as a single Rust binary (`tomato_server`) running an Axum HTTP/SSE server alongside supervised Tokio background workers (dispatch consumer, offer-timeout sweeper, offline-rider sweeper, dispatch reconciler, Redis Pub/Sub SSE multiplexer, and `sysinfo` runtime metrics collector).
 
 ## 1. Storage & Responsibility Split
 
