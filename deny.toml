@@ -7,7 +7,11 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is pulled transitively by sqlx-core 0.9.1 and expect-json/axum-test 21.1.0.
+    # Revisit once upstream migrates to `jiff` or `time`.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
@@ -17,6 +21,8 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
     "ISC",
     "Unicode-3.0",
     "Zlib",
