@@ -1,3 +1,7 @@
+<p align="left">
+  <img src=".github/assets/tomato_header.svg" alt="Tomato Live — Real-time order dispatch" width="372">
+</p>
+
 # AGENTS.md
 
 > **Docs:** [README](.github/README.md) · [Architecture](docs/architecture.md) · [Master Spec](docs/context.md) · **Engineering Rules**
@@ -181,3 +185,7 @@ Which executes:
 - All ongoing development happens on **`dev`** and merges into **`main`** via Pull Request (`main` should be protected against direct pushes).
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs 5 parallel, cached, non-overlapping jobs on PRs to `main` and pushes to `dev`: `static_checks`, `clippy`, `test_unit`, `test_integration`, and `security`.
 - [`.github/workflows/publish_image.yml`](.github/workflows/publish_image.yml) builds and publishes `ghcr.io/parazeeknova/tomato` (`v<VERSION>`, `sha-<short>`, `latest`) on merges to `main` using Buildx GHA layer caching.
+
+<p align="center">
+  <img src=".github/assets/tomato_footer.svg" alt="Tomato Live" width="100%">
+</p>

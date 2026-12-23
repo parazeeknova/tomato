@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="../.github/assets/tomato_header.svg" alt="Tomato Live — Real-time order dispatch" width="372">
+</p>
+
 # CONTEXT.md — Master Build Specification (Tomato Live)
 
 > **Docs:** [README](../.github/README.md) · [Architecture](./architecture.md) · **Master Spec** · [Engineering Rules](../AGENTS.md)
@@ -191,3 +195,7 @@ Write integration tests in `tests/integration/` backed by `testcontainers` (`pos
 3. **Phase 3:** `locations/` (Redis GEO + heartbeat + offline sweeper) + `dispatch/` (Streams worker + ZSET timeouts + atomic accept + reconciler + batching + surge).
 4. **Phase 4:** `tracking/` (SSE + `PSUBSCRIBE` multiplexer + ETA) + `support/` (grounded tools + delay classifier + fallback) + `middleware/` (Redis Lua rate limiter).
 5. **Phase 5:** `tests/integration/` (all 11 suites), `src/bin/simulate.rs`, `cargo sqlx prepare`, and final `just check` green.
+
+<p align="center">
+  <img src="../.github/assets/tomato_footer.svg" alt="Tomato Live" width="100%">
+</p>

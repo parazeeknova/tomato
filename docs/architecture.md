@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="../.github/assets/tomato_header.svg" alt="Tomato Live — Real-time order dispatch" width="372">
+</p>
+
 # Architecture
 
 > **Docs:** [README](../.github/README.md) · **Architecture** · [Master Spec](./context.md) · [Engineering Rules](../AGENTS.md)
@@ -119,3 +123,7 @@ A deterministic **ops delay classifier** evaluates those same facts into one of:
 - **Route-Aware Batching (2 orders / 1 rider):** Dispatch considers riders with `active_order_count = 1` (< `capacity`) when pickup distance `<= 1.5 km` and best-stop-order detour `<= 2.5 km` (relaxed to `3.5 km` under surge).
 - **Surge-Aware Assignment:** Computes `surge_ratio = unassigned_ready_orders / max(1, free_rider_slots)` every 10s. Above `1.2`, widens initial search radius (`3 → 5 km`), orders dispatch priority by wait time, and relaxes batching thresholds.
 - **Actor-Keyed Rate Limiting:** Redis Lua sliding-window limiter keyed by `jwt.sub` (never raw IP alone, so multi-actor simulators from one host are not falsely throttled). Returns `429` with `Retry-After` and `X-RateLimit-*` headers. `/api/eval/actors` and `/api/payments/webhook` are exempt.
+
+<p align="center">
+  <img src="../.github/assets/tomato_footer.svg" alt="Tomato Live" width="100%">
+</p>

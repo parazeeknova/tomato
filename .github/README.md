@@ -1,15 +1,20 @@
-# Tomato Live
+<p align="left">
+  <img src="./assets/tomato_header.svg" alt="Tomato Live — Real-time order dispatch" width="372">
+</p>
 
-[![CI](https://github.com/parazeeknova/tomato/actions/workflows/ci.yml/badge.svg)](https://github.com/parazeeknova/tomato/actions/workflows/ci.yml)
-[![Container](https://img.shields.io/badge/ghcr.io-tomato-blue?logo=docker)](https://github.com/parazeeknova/tomato/pkgs/container/tomato)
-[![Rust](https://img.shields.io/badge/rust-nightly%20%7C%20edition%202024-orange?logo=rust)](../rust-toolchain.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](../LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/parazeeknova/tomato/ci.yml?style=flat-square&label=ci&color=2d6a4f&labelColor=2b1d1e)](https://github.com/parazeeknova/tomato/actions/workflows/ci.yml)
+[![Container](https://img.shields.io/badge/ghcr.io-tomato-e63946?style=flat-square&labelColor=2b1d1e)](https://github.com/parazeeknova/tomato/pkgs/container/tomato)
+[![Rust](https://img.shields.io/badge/rust-nightly%20%7C%202024-b51d2a?style=flat-square&labelColor=2b1d1e)](../rust-toolchain.toml)
+[![Postgres](https://img.shields.io/badge/postgres-19-e63946?style=flat-square&labelColor=2b1d1e)](../compose.yaml)
+[![Redis](https://img.shields.io/badge/redis-8.6-c1121f?style=flat-square&labelColor=2b1d1e)](../compose.yaml)
+[![AI](https://img.shields.io/badge/ai-muse--ember--1.1-52b788?style=flat-square&labelColor=2b1d1e)](../docs/context.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-40916c?style=flat-square&labelColor=2b1d1e)](../LICENSE)
 
 **Tomato Live** is a high-concurrency food-delivery order dispatch and live tracking backend written in **Rust** (Edition 2024, Axum 0.8). It is engineered for **50,000+ orders/day** in a single city with strict ACID dispatch guarantees—zero double assignments, hard rider capacity enforcement, sub-second geospatial matching, multiplexed real-time SSE tracking with rolling ETAs, signed payment webhooks, runtime observability (colored dev logs, CPU/RAM metrics, Prometheus `/metrics`, OpenTelemetry OTLP), and grounded AI customer support powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`).
 
 ---
 
-## How It Works
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> How It Works
 
 ```mermaid
 flowchart LR
@@ -37,7 +42,7 @@ flowchart LR
 
 ---
 
-## Core Capabilities
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Core Capabilities
 
 - **Zero Double Assignment & Capacity Safety** — Canonical lock ordering (`dispatch_offers` → `orders` → `riders`), `FOR UPDATE` expiry checks on the database clock, and PostgreSQL partial unique indexes (`uniq_accepted_offer_per_order`, `uniq_pending_offer_per_order`).
 - **PostgreSQL 19 Idempotency** — Atomic `INSERT ... ON CONFLICT ... DO SELECT FOR UPDATE` idempotency keys for `POST /api/orders` with SHA-256 request body hashing.
@@ -50,7 +55,7 @@ flowchart LR
 
 ---
 
-## Tech Stack
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Tech Stack
 
 | Layer | Technology |
 |---|---|
@@ -65,9 +70,9 @@ flowchart LR
 
 ---
 
-## Quick Start
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Quick Start
 
-### 1. Clone & Install Cached Git Hooks
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 1. Clone & Install Cached Git Hooks
 ```bash
 git clone https://github.com/parazeeknova/tomato.git
 cd tomato
@@ -75,12 +80,12 @@ cd tomato
 ```
 Hooks validate `snake_case` filenames, enforce `<type>[<SCOPE>]: <summary>` commit headers, run content-cached `rustfmt` / `clippy` / unit tests, and auto-bump the repo version (`0.0.1` → … → `0.0.9` → `0.1.0` → … → `1.0.0`).
 
-### 2. Enter Dev Environment (Optional Nix + direnv)
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 2. Enter Dev Environment (Optional Nix + direnv)
 ```bash
 direnv allow      # loads flake.nix nightly toolchain, wild/mold, sccache, and layered dev defaults
 ```
 
-### 3. Run Locally or with Docker Compose
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 3. Run Locally or with Docker Compose
 ```bash
 # Full stack (PostgreSQL 19 + Redis 8.6 + API)
 just dev_stack
@@ -99,7 +104,7 @@ Once running:
 
 ---
 
-## API Overview
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> API Overview
 
 All errors use a single envelope:
 ```json
@@ -131,7 +136,7 @@ All errors use a single envelope:
 
 ---
 
-## Verification & Load Testing
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Verification & Load Testing
 
 ```bash
 # Format, strict Clippy (--all-features), unit + Testcontainers integration tests
@@ -150,7 +155,7 @@ just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-s
 
 ---
 
-## Branching, CI & Container Publishing
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Branching, CI & Container Publishing
 
 - **Workflow:** Develop on `dev` → open a Pull Request to `main` (direct pushes to `main` restricted by branch protection).
 - **PR / `dev` CI ([`ci.yml`](./workflows/ci.yml)):** Runs 5 cached, parallel, non-overlapping jobs:
@@ -163,7 +168,7 @@ just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-s
 
 ---
 
-## Documentation
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Documentation
 
 | Document | Purpose |
 |---|---|
@@ -171,3 +176,7 @@ just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-s
 | **[Master Specification](../docs/context.md)** | Full API contracts, database schema, milestone specs, and integration test matrix |
 | **[Engineering Rules (`AGENTS.md`)](../AGENTS.md)** | Strict Rust/Clippy rules, naming conventions, commit format, cached hooks, observability, and CI standards |
 | **[License](../LICENSE)** | MIT License |
+
+<p align="center">
+  <img src="./assets/tomato_footer.svg" alt="Tomato Live" width="100%">
+</p>
