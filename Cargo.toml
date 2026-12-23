@@ -3,7 +3,7 @@ resolver = "3"
 members = [".", "tools/repo_hooks"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.103"
 license = "MIT"
@@ -14,7 +14,7 @@ publish = false
 # Core async runtime & HTTP / OpenAPI
 axum = { version = "0.8.9", features = ["macros"] }
 tokio = { version = "1.55.0", features = ["full"] }
-tokio-stream = "0.1.19"
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = [

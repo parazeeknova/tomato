@@ -50,6 +50,8 @@ pub struct AppState {
     pub db: PgPool,
     /// Multiplexed auto-reconnecting Redis 8.6 connection manager.
     pub redis: ConnectionManager,
+    /// Shared in-memory SSE fan-out hub fed by one Redis `PSUBSCRIBE` connection.
+    pub tracking_hub: tracking::TrackingHub,
 }
 
 impl fmt::Debug for AppState {
@@ -57,6 +59,7 @@ impl fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("config", &self.config)
             .field("db_size", &self.db.size())
+            .field("active_tracking_topics", &self.tracking_hub.active_topics())
             .finish_non_exhaustive()
     }
 }
@@ -98,7 +101,12 @@ pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError>
         }
     })?;
 
-    Ok(AppState { config, db, redis })
+    Ok(AppState {
+        config,
+        db,
+        redis,
+        tracking_hub: tracking::TrackingHub::new(),
+    })
 }
 
 /// Response body for `GET /health`.
@@ -130,7 +138,9 @@ pub struct HealthResponse {
         (name = "orders", description = "Order lifecycle, state machine, and PG19 idempotency"),
         (name = "payments", description = "Signed payment webhooks and deduplication"),
         (name = "locations", description = "Rider GPS GEO/heartbeat ingestion and offline sweeping"),
-        (name = "dispatch", description = "Async dispatch offers, lock-ordered accept, batching, and surge")
+        (name = "dispatch", description = "Async dispatch offers, lock-ordered accept, batching, and surge"),
+        (name = "tracking", description = "SSE live tracking backed by shared PSUBSCRIBE multiplexer"),
+        (name = "support", description = "Grounded Meta Muse Ember 1.1 support and delay classification")
     )
 )]
 struct ApiDoc;
@@ -213,6 +223,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(payments::router())
         .merge(locations::router())
         .merge(dispatch::router())
+        .merge(tracking::router())
+        .merge(support::router())
         .split_for_parts();
 
     let openapi_json = api.clone();
@@ -227,6 +239,10 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .merge(Scalar::with_url("/docs", api))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::rate_limit,
+        ))
         .layer(from_fn(track_http_metrics))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {

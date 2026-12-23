@@ -45,6 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.rider_offline_ms,
         shutdown.clone(),
     );
+    let tracking_pubsub_task = tomato::tracking::spawn_pubsub_multiplexer(
+        config.redis_url.clone(),
+        state.tracking_hub.clone(),
+        shutdown.clone(),
+    );
     let bind_addr = config.bind_addr();
     let app = build_router(state);
 
@@ -69,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
 
+    let _ = tracking_pubsub_task.await;
     let _ = reconciler_task.await;
     let _ = timeout_sweeper_task.await;
     let _ = dispatch_worker_task.await;
