@@ -1,0 +1,22 @@
+# cargo-forge cross-platform release build configuration (https://cargo-forge.dev/)
+# Install: `cargo install forge-release`
+# Run:     `cargo forge build`
+
+[project]
+name = "tomato_server"
+description = "Tomato Live high-concurrency order dispatch and live tracking backend"
+
+[build]
+profile = "release"
+artifacts_dir = "release-artifacts"
+checksums = true
+
+[[targets]]
+id = "linux-x86_64"
+triple = "x86_64-unknown-linux-gnu"
+archive = "tar.gz"
+
+[[targets]]
+id = "linux-aarch64"
+triple = "aarch64-unknown-linux-gnu"
+archive = "tar.gz"

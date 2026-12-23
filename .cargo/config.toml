@@ -1,0 +1,21 @@
+[build]
+# Use sccache automatically by exporting RUSTC_WRAPPER=sccache (configured in flake.nix)
+# incremental = true
+
+# Optional ultra-fast Linux linker:
+# Install `wild` (preferred) or `mold` and export:
+#   RUSTFLAGS="-C link-arg=-fuse-ld=wild"   (or via `nix develop` which configures it automatically)
+# Keeping link-arg out of hardcoded rustflags ensures plain `cargo build` works on every machine.
+
+[alias]
+c = "check --workspace --all-targets"
+cl = "clippy --workspace --all-targets -- -D warnings"
+t = "test --workspace --lib --bins"
+lint-all = "clippy --workspace --all-targets --all-features -- -D warnings"
+fmt-check = "fmt --all -- --check"
+hooks-status = "run -p repo_hooks -- status"
+hooks-bump = "run -p repo_hooks -- bump"
+sim = "run --release --bin simulate --"
+
+[env]
+APP_ENV = "development"
