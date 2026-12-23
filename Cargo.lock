@@ -2783,7 +2783,7 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "repo_hooks"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "clap",
  "hex",
@@ -3819,7 +3819,7 @@ dependencies = [
 
 [[package]]
 name = "tomato"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "axum",
  "axum-test",
