@@ -1,0 +1,52 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+GIT_DIR="$(git rev-parse --git-dir)"
+case "$GIT_DIR" in
+  /*) ;;
+  *) GIT_DIR="$REPO_ROOT/$GIT_DIR" ;;
+esac
+
+CACHE_DIR="$GIT_DIR/tomato_hooks_cache/bin"
+BIN_PATH="$CACHE_DIR/repo_hooks"
+HASH_PATH="$CACHE_DIR/repo_hooks.sha256"
+
+mkdir -p "$CACHE_DIR"
+
+# Compute fingerprint from repo_hooks manifest/sources + active rustc version.
+HASH_CMD=""
+if command -v sha256sum >/dev/null 2>&1; then
+  HASH_CMD="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  HASH_CMD="shasum -a 256"
+else
+  echo "[hooks] error: sha256sum or shasum is required" >&2
+  exit 1
+fi
+
+RUSTC_VER="$(rustc --version 2>/dev/null || echo unknown)"
+FINGERPRINT="$(
+  {
+    printf '%s\n' "$RUSTC_VER"
+    find "$REPO_ROOT/tools/repo_hooks/src" "$REPO_ROOT/tools/repo_hooks/Cargo.toml" \
+      -type f | LC_ALL=C sort | xargs $HASH_CMD
+  } | $HASH_CMD | awk '{print $1}'
+)"
+
+CACHED_HASH=""
+if [ -f "$HASH_PATH" ]; then
+  CACHED_HASH="$(cat "$HASH_PATH")"
+fi
+
+if [ ! -x "$BIN_PATH" ] || [ "$FINGERPRINT" != "$CACHED_HASH" ]; then
+  echo "[hooks] building cached repo_hooks binary..." >&2
+  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p repo_hooks --release --locked 2>&1 >&2 \
+    || cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p repo_hooks --release >&2
+  cp "$REPO_ROOT/target/release/repo_hooks" "$BIN_PATH.tmp"
+  chmod +x "$BIN_PATH.tmp"
+  mv "$BIN_PATH.tmp" "$BIN_PATH"
+  printf '%s\n' "$FINGERPRINT" > "$HASH_PATH"
+fi
+
+exec "$BIN_PATH" "$@"
