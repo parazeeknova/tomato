@@ -1,0 +1,74 @@
+# Strict Clippy configuration for Tomato Live (Edition 2024 / Nightly)
+msrv = "1.103.0"
+
+# Keep functions concise and readable
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 100
+too-many-arguments-threshold = 7
+type-complexity-threshold = 250
+
+# Allow tests to use unwrap/expect/panic for ergonomic assertions
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = false
+allow-print-in-tests = false
+
+# Domain and infrastructure identifiers recognized by doc_markdown lint
+doc-valid-idents = [
+    "PostgreSQL",
+    "Postgres",
+    "OpenAPI",
+    "OpenTelemetry",
+    "OTel",
+    "OTLP",
+    "SQLx",
+    "SSE",
+    "JWT",
+    "JWTs",
+    "HMAC",
+    "SHA",
+    "UUID",
+    "JSONB",
+    "ZSET",
+    "PubSub",
+    "GEOADD",
+    "GEOSEARCH",
+    "HSET",
+    "ZADD",
+    "ZSCORE",
+    "ZRANGEBYSCORE",
+    "XADD",
+    "XREADGROUP",
+    "PSUBSCRIBE",
+    "SADD",
+    "SMEMBERS",
+    "Testcontainers",
+    "ACID",
+    "EMA",
+    "ETA",
+    "ETAs",
+    "GPS",
+    "CRUD",
+    "RBAC",
+    "CORS",
+    "TLS",
+    "HTTP",
+    "URL",
+    "URLs",
+    "CLI",
+    "API",
+    "APIs",
+    "DTO",
+    "DTOs",
+    "ID",
+    "IDs",
+]
+
+# Guardrails against accidental blocking or unsafe patterns
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Use tokio::time::sleep in async services to avoid blocking worker threads." },
+    { path = "std::env::set_var", reason = "Mutating process env is unsafe in Rust 2024; pass typed config instead." },
+    { path = "std::env::remove_var", reason = "Mutating process env is unsafe in Rust 2024; pass typed config instead." },
+]

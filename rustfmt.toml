@@ -1,0 +1,28 @@
+# Nightly rustfmt configuration (requires nightly toolchain pinned in rust-toolchain.toml)
+edition = "2024"
+style_edition = "2024"
+unstable_features = true
+
+# Layout & wrapping
+max_width = 100
+comment_width = 100
+wrap_comments = true
+normalize_comments = true
+newline_style = "Unix"
+reorder_imports = true
+reorder_modules = true
+reorder_impl_items = true
+
+# Clean imports (minimizes diff noise and enforces deterministic grouping)
+imports_granularity = "Module"
+group_imports = "StdExternalCrate"
+
+# Readability & consistency
+format_code_in_doc_comments = true
+format_macro_matchers = true
+match_block_trailing_comma = true
+use_field_init_shorthand = true
+use_try_shorthand = true
+use_small_heuristics = "Default"
+condense_wildcard_suffixes = true
+error_on_line_overflow = false
