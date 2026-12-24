@@ -83,6 +83,7 @@ async fn pay_and_ready(server: &TestServer, secret: &str, rest_tok: &str, order_
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn test_sse_live_tracking_and_eta() {
     let ctx = TestContext::start().await;
     let state = ctx.state();
@@ -127,54 +128,23 @@ async fn test_sse_live_tracking_and_eta() {
         .await
         .assert_status(StatusCode::OK);
 
-    // Subscribe to the shared TrackingHub before moving rider closer.
-    let mut rx = state.tracking_hub.subscribe(order_id);
-    // Allow PSUBSCRIBE task to finish connecting before publishing.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
-    // Move rider far -> near and assert live events arrive with decreasing ETA.
-    server
-        .post(&format!("/api/riders/{rider_id}/location"))
-        .add_header(AUTHORIZATION, auth_hdr(rider_tok))
-        .json(&json!({ "lat": 12.9716, "lng": 77.5946, "speed_kmh": 24.0 }))
-        .await
-        .assert_status(StatusCode::OK);
-    let msg1: Value = serde_json::from_str(
-        &tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("t1")
-            .expect("rx1"),
-    )
-    .expect("json1");
-    let eta1 = msg1["eta_seconds"].as_i64().expect("eta1");
-
-    server
-        .post(&format!("/api/riders/{rider_id}/location"))
-        .add_header(AUTHORIZATION, auth_hdr(rider_tok))
-        .json(&json!({ "lat": 12.999, "lng": 77.619, "speed_kmh": 24.0 }))
-        .await
-        .assert_status(StatusCode::OK);
-    let msg2: Value = serde_json::from_str(
-        &tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("t2")
-            .expect("rx2"),
-    )
-    .expect("json2");
-    let eta2 = msg2["eta_seconds"].as_i64().expect("eta2");
-    assert!(eta1 > eta2, "expected ETA to decrease: {eta1} -> {eta2}");
-
-    // Verify SSE headers and ?token= auth on GET /api/orders/{id}/track against a live socket.
+    // Open the real HTTP SSE stream BEFORE moving the rider closer so live forwarding is tested
+    // end-to-end.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let serve_router = tomato::build_router(state);
+    let mut serve_state = state.clone();
+    serve_state.shutdown = shutdown.clone();
+    let serve_router = tomato::build_router(serve_state);
     let srv_handle = tokio::spawn(async move {
         let _ = axum::serve(listener, serve_router).await;
     });
 
-    let resp = reqwest::get(format!(
+    // Allow PSUBSCRIBE task to finish connecting before opening SSE and publishing pings.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut resp = reqwest::get(format!(
         "http://{addr}/api/orders/{order_id}/track?token={cust_tok}"
     ))
     .await
@@ -193,8 +163,52 @@ async fn test_sse_live_tracking_and_eta() {
         Some("no")
     );
 
-    srv_handle.abort();
+    let mut buf = String::new();
+    let next_data_frame = async |resp: &mut reqwest::Response, buf: &mut String| -> Value {
+        loop {
+            if let Some(pos) = buf.find("\n\n") {
+                let frame = buf[..pos].to_owned();
+                buf.drain(..pos + 2);
+                if let Some(data_line) = frame.lines().find_map(|l| l.strip_prefix("data:")) {
+                    return serde_json::from_str(data_line.trim()).expect("sse json");
+                }
+                continue;
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(3), resp.chunk())
+                .await
+                .expect("sse timeout")
+                .expect("sse chunk err")
+                .expect("sse eof");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    };
+
+    // Consume initial SNAPSHOT frame.
+    let snap = next_data_frame(&mut resp, &mut buf).await;
+    assert_eq!(snap["event_type"], "SNAPSHOT");
+
+    // Move rider far -> near and assert live ETA updates arrive over the SSE HTTP response.
+    server
+        .post(&format!("/api/riders/{rider_id}/location"))
+        .add_header(AUTHORIZATION, auth_hdr(rider_tok))
+        .json(&json!({ "lat": 12.9716, "lng": 77.5946, "speed_kmh": 24.0 }))
+        .await
+        .assert_status(StatusCode::OK);
+    let msg1 = next_data_frame(&mut resp, &mut buf).await;
+    let eta1 = msg1["eta_seconds"].as_i64().expect("eta1");
+
+    server
+        .post(&format!("/api/riders/{rider_id}/location"))
+        .add_header(AUTHORIZATION, auth_hdr(rider_tok))
+        .json(&json!({ "lat": 12.999, "lng": 77.619, "speed_kmh": 24.0 }))
+        .await
+        .assert_status(StatusCode::OK);
+    let msg2 = next_data_frame(&mut resp, &mut buf).await;
+    let eta2 = msg2["eta_seconds"].as_i64().expect("eta2");
+    assert!(eta1 > eta2, "expected ETA to decrease: {eta1} -> {eta2}");
+
     shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
     let _ = mux.await;
 }
 
@@ -202,7 +216,7 @@ async fn test_sse_live_tracking_and_eta() {
 async fn test_ai_support_grounded() {
     let ctx = TestContext::start().await;
     let server = TestServer::new(ctx.router());
-    let actors = seed(&server, 1, 1, 0).await;
+    let actors = seed(&server, 1, 1, 1).await;
     let cust_tok = actors["customers"][0]["token"].as_str().expect("cust");
     let rest_id = actors["restaurants"][0]["id"].as_str().expect("rest");
     let rest_tok = actors["restaurants"][0]["token"]
@@ -226,7 +240,7 @@ async fn test_ai_support_grounded() {
             .is_some_and(|s| s.contains("payment"))
     );
 
-    // 2. NO_RIDER_AVAILABLE order (READY with expired offer & no rider).
+    // 2. NO_RIDER_AVAILABLE order (READY < 60s old with an explicitly inserted expired offer).
     let no_rider_id = place_order(&server, cust_tok, rest_id).await;
     pay_and_ready(
         &server,
@@ -235,20 +249,15 @@ async fn test_ai_support_grounded() {
         no_rider_id,
     )
     .await;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO dispatch_offers (order_id, rider_id, status, expires_at) \
          SELECT $1, id, 'EXPIRED', NOW() - interval '10 seconds' FROM riders LIMIT 1",
     )
     .bind(no_rider_id)
     .execute(&ctx.db)
     .await
-    .ok();
-    // Backdate ready_at so NO_RIDER_AVAILABLE triggers even with 0 riders seeded.
-    sqlx::query("UPDATE orders SET ready_at = NOW() - interval '120 seconds' WHERE id = $1")
-        .bind(no_rider_id)
-        .execute(&ctx.db)
-        .await
-        .expect("backdate ready_at");
+    .expect("insert expired offer");
+    assert_eq!(inserted.rows_affected(), 1);
 
     let resp2 = server
         .post("/api/support/ask")

@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::AuthUser;
-use crate::dispatch::scoring::{SurgeSnapshot, evaluate_batch_detour_km};
+use crate::dispatch::scoring::{SurgeSnapshot, evaluate_batch_detour_for_phase_km};
 use crate::error::{AppError, AppPath};
 use crate::eval::GeoPoint;
 use crate::locations::{RIDERS_GEO_KEY, RIDERS_HEARTBEAT_KEY, haversine_km, now_epoch_ms};
@@ -267,6 +267,65 @@ async fn accept_offer(
     };
 
     let batched = new_active_count > 1;
+    if batched {
+        let existing: Option<(String, f64, f64, f64, f64)> = sqlx::query_as(
+            "SELECT status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng \
+             FROM orders \
+             WHERE rider_id = $1 AND status IN ('READY', 'PICKED_UP') \
+             ORDER BY assigned_at ASC NULLS LAST \
+             LIMIT 1",
+        )
+        .bind(rider_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let candidate_order: (f64, f64, f64, f64) = sqlx::query_as(
+            "SELECT pickup_lat, pickup_lng, dropoff_lat, dropoff_lng FROM orders WHERE id = $1",
+        )
+        .bind(order_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if let Some((ex_status, ex_p_lat, ex_p_lng, ex_d_lat, ex_d_lng)) = existing {
+            let ex_pickup = GeoPoint {
+                lat: ex_p_lat,
+                lng: ex_p_lng,
+            };
+            let ex_dropoff = GeoPoint {
+                lat: ex_d_lat,
+                lng: ex_d_lng,
+            };
+            let new_pickup = GeoPoint {
+                lat: candidate_order.0,
+                lng: candidate_order.1,
+            };
+            let new_dropoff = GeoPoint {
+                lat: candidate_order.2,
+                lng: candidate_order.3,
+            };
+            let rider_loc = crate::locations::read_rider_meta(&state.redis, rider_id)
+                .await
+                .map_or(ex_pickup, |(loc, ..)| loc);
+            let surge = compute_surge_snapshot(&state.db).await?;
+            let compatible = evaluate_batch_detour_for_phase_km(
+                rider_loc,
+                ex_pickup,
+                ex_dropoff,
+                ex_status == "PICKED_UP",
+                new_pickup,
+                new_dropoff,
+                surge.batch_detour_limit_km,
+            );
+            if compatible.is_none() {
+                return Err(AppError::Conflict {
+                    code: "BATCH_INCOMPATIBLE",
+                    message: "Order cannot be batched with the rider's current active route"
+                        .to_owned(),
+                    details: json!({ "order_id": order_id, "rider_id": rider_id }),
+                });
+            }
+        }
+    }
 
     sqlx::query(
         "UPDATE dispatch_offers SET status = 'ACCEPTED', responded_at = NOW() WHERE id = $1",
@@ -312,6 +371,7 @@ async fn accept_offer(
     tx.commit().await?;
 
     // Post-commit Redis updates (active order set + remove timeout + Pub/Sub).
+    // Any missed SADD is automatically repaired by reconcile_active_rider_sets in the reconciler.
     let mut conn = state.redis.clone();
     let mut pipe = redis::pipe();
     pipe.cmd("SADD")
@@ -323,7 +383,8 @@ async fn accept_offer(
         .arg(offer_id.to_string())
         .ignore();
     if let Err(err) = pipe.query_async::<()>(&mut conn).await {
-        tracing::warn!(order_id = %order_id, rider_id = %rider_id, error = %err, "failed to update Redis post-accept");
+        tracing::warn!(order_id = %order_id, rider_id = %rider_id, error = %err, "failed to update Redis post-accept; reconciler will repair membership");
+        state.dispatch_wake.notify_one();
     }
 
     let order_resp = updated_order.into_response()?;
@@ -355,9 +416,10 @@ async fn filter_online_geo_candidates(
     redis: &ConnectionManager,
     pickup: GeoPoint,
     radius_km: f64,
+    count: usize,
     rider_offline_ms: u64,
     excluded: &HashSet<Uuid>,
-) -> Result<Vec<(Uuid, GeoPoint)>, AppError> {
+) -> Result<(Vec<(Uuid, GeoPoint)>, usize), AppError> {
     let mut conn = redis.clone();
     // GEOSEARCH requires LONGITUDE FIRST, LATITUDE SECOND.
     let raw: Vec<(String, (String, String))> = redis::cmd("GEOSEARCH")
@@ -370,12 +432,13 @@ async fn filter_online_geo_candidates(
         .arg("km")
         .arg("ASC")
         .arg("COUNT")
-        .arg(50)
+        .arg(count)
         .arg("WITHCOORD")
         .query_async(&mut conn)
         .await?;
 
-    let mut parsed = Vec::with_capacity(raw.len());
+    let raw_len = raw.len();
+    let mut parsed = Vec::with_capacity(raw_len);
     for (member, (lng_s, lat_s)) in raw {
         let Ok(id) = Uuid::parse_str(&member) else {
             continue;
@@ -390,7 +453,7 @@ async fn filter_online_geo_candidates(
     }
 
     if parsed.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), raw_len));
     }
 
     // Zero-lag read-time heartbeat filter in one pipelined round-trip.
@@ -416,7 +479,7 @@ async fn filter_online_geo_candidates(
         })
         .collect();
 
-    Ok(online)
+    Ok((online, raw_len))
 }
 
 async fn pick_best_candidate(
@@ -449,25 +512,26 @@ async fn pick_best_candidate(
         .map(|(id, cap, active)| (id, (cap, active)))
         .collect();
 
-    // Load active orders for busy candidates so we can run route-aware batch scoring.
+    // Load active orders for busy candidates so we can run phase- and route-aware batch scoring.
     let busy_ids: Vec<Uuid> = rider_state
         .iter()
         .filter(|(_, (_, active))| *active > 0)
         .map(|(id, _)| *id)
         .collect();
 
-    let mut active_orders_by_rider: HashMap<Uuid, (GeoPoint, GeoPoint)> = HashMap::new();
+    let mut active_orders_by_rider: HashMap<Uuid, (bool, GeoPoint, GeoPoint)> = HashMap::new();
     if !busy_ids.is_empty() {
-        let rows: Vec<(Uuid, f64, f64, f64, f64)> = sqlx::query_as(
-            "SELECT rider_id, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng \
+        let rows: Vec<(Uuid, String, f64, f64, f64, f64)> = sqlx::query_as(
+            "SELECT rider_id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng \
              FROM orders \
              WHERE rider_id = ANY($1) AND status IN ('READY', 'PICKED_UP')",
         )
         .bind(&busy_ids)
         .fetch_all(db)
         .await?;
-        for (rider_id, p_lat, p_lng, d_lat, d_lng) in rows {
+        for (rider_id, status, p_lat, p_lng, d_lat, d_lng) in rows {
             active_orders_by_rider.entry(rider_id).or_insert((
+                status == "PICKED_UP",
                 GeoPoint {
                     lat: p_lat,
                     lng: p_lng,
@@ -493,11 +557,12 @@ async fn pick_best_candidate(
             if best_free.is_none_or(|(best_d, _)| dist < best_d) {
                 best_free = Some((dist, *id));
             }
-        } else if let Some((ex_pickup, ex_dropoff)) = active_orders_by_rider.get(id)
-            && let Some(detour) = evaluate_batch_detour_km(
+        } else if let Some((picked_up, ex_pickup, ex_dropoff)) = active_orders_by_rider.get(id)
+            && let Some(detour) = evaluate_batch_detour_for_phase_km(
                 *loc,
                 *ex_pickup,
                 *ex_dropoff,
+                *picked_up,
                 new_pickup,
                 new_dropoff,
                 detour_limit_km,
@@ -520,14 +585,28 @@ async fn find_candidate_across_radii(
     rider_offline_ms: u64,
     excluded: &HashSet<Uuid>,
 ) -> Result<Option<Uuid>, AppError> {
+    const GEO_COUNTS: &[usize] = &[50, 200, 500];
     for radius_km in surge.search_radii_km() {
-        let online =
-            filter_online_geo_candidates(redis, pickup, *radius_km, rider_offline_ms, excluded)
-                .await?;
-        if let Some(rider) =
-            pick_best_candidate(db, &online, pickup, dropoff, surge.batch_detour_limit_km).await?
-        {
-            return Ok(Some(rider));
+        for &count in GEO_COUNTS {
+            let (online, raw_len) = filter_online_geo_candidates(
+                redis,
+                pickup,
+                *radius_km,
+                count,
+                rider_offline_ms,
+                excluded,
+            )
+            .await?;
+            if let Some(rider) =
+                pick_best_candidate(db, &online, pickup, dropoff, surge.batch_detour_limit_km)
+                    .await?
+            {
+                return Ok(Some(rider));
+            }
+            if raw_len < count {
+                // Exhausted all riders inside this radius; widen radius ring next.
+                break;
+            }
         }
     }
     Ok(None)
@@ -727,6 +806,108 @@ pub async fn sweep_expired_offers(
     Ok(count)
 }
 
+/// Repairs Redis `rider:active_orders:{rider_id}` membership sets from authoritative PostgreSQL
+/// active assignments so transient post-accept `SADD` failures self-heal automatically.
+///
+/// # Errors
+///
+/// Returns [`AppError`] on database or Redis failure.
+pub async fn reconcile_active_rider_sets(
+    db: &PgPool,
+    redis: &ConnectionManager,
+) -> Result<usize, AppError> {
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT rider_id, id \
+         FROM orders \
+         WHERE rider_id IS NOT NULL AND status IN ('READY', 'PICKED_UP') \
+         LIMIT 500",
+    )
+    .fetch_all(db)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut pipe = redis::pipe();
+    for (rider_id, order_id) in &rows {
+        pipe.cmd("SADD")
+            .arg(format!("rider:active_orders:{rider_id}"))
+            .arg(order_id.to_string())
+            .ignore();
+    }
+    let mut conn = redis.clone();
+    pipe.query_async::<()>(&mut conn).await?;
+    Ok(rows.len())
+}
+
+/// Scans one fair keyset page of `READY` unassigned orders lacking an active `PENDING` offer and
+/// dispatches them, advancing `cursor` so older un-dispatchable orders cannot starve newer ones.
+///
+/// # Errors
+///
+/// Returns [`AppError`] on database failure.
+pub async fn reconcile_unassigned_orders_with_cursor(
+    db: &PgPool,
+    redis: &ConnectionManager,
+    offer_timeout_ms: u64,
+    rider_offline_ms: u64,
+    cursor: &mut Option<(DateTime<Utc>, Uuid)>,
+) -> Result<usize, AppError> {
+    let rows: Vec<(Uuid, DateTime<Utc>)> = if let Some((last_ready, last_id)) = *cursor {
+        sqlx::query_as(
+            "SELECT o.id, COALESCE(o.ready_at, o.placed_at) AS sort_at \
+             FROM orders o \
+             WHERE o.status = 'READY' \
+               AND o.rider_id IS NULL \
+               AND (COALESCE(o.ready_at, o.placed_at), o.id) > ($1, $2) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM dispatch_offers d \
+                   WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
+               ) \
+             ORDER BY sort_at ASC, o.id ASC \
+             LIMIT 50",
+        )
+        .bind(last_ready)
+        .bind(last_id)
+        .fetch_all(db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT o.id, COALESCE(o.ready_at, o.placed_at) AS sort_at \
+             FROM orders o \
+             WHERE o.status = 'READY' \
+               AND o.rider_id IS NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM dispatch_offers d \
+                   WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
+               ) \
+             ORDER BY sort_at ASC, o.id ASC \
+             LIMIT 50",
+        )
+        .fetch_all(db)
+        .await?
+    };
+
+    *cursor = if rows.len() == 50 {
+        rows.last().map(|(id, ts)| (*ts, *id))
+    } else {
+        None
+    };
+
+    let mut dispatched = 0usize;
+    for (order_id, _) in rows {
+        if dispatch_order(db, redis, offer_timeout_ms, rider_offline_ms, order_id)
+            .await?
+            .is_some()
+        {
+            dispatched += 1;
+        }
+    }
+
+    Ok(dispatched)
+}
+
 /// Scans for `READY` unassigned orders lacking an active `PENDING` offer and enqueues them.
 ///
 /// # Errors
@@ -738,32 +919,15 @@ pub async fn reconcile_unassigned_orders(
     offer_timeout_ms: u64,
     rider_offline_ms: u64,
 ) -> Result<usize, AppError> {
-    let order_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT o.id \
-         FROM orders o \
-         WHERE o.status = 'READY' \
-           AND o.rider_id IS NULL \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM dispatch_offers d \
-               WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
-           ) \
-         ORDER BY o.ready_at ASC NULLS LAST \
-         LIMIT 50",
+    let mut cursor = None;
+    reconcile_unassigned_orders_with_cursor(
+        db,
+        redis,
+        offer_timeout_ms,
+        rider_offline_ms,
+        &mut cursor,
     )
-    .fetch_all(db)
-    .await?;
-
-    let mut dispatched = 0usize;
-    for order_id in order_ids {
-        if dispatch_order(db, redis, offer_timeout_ms, rider_offline_ms, order_id)
-            .await?
-            .is_some()
-        {
-            dispatched += 1;
-        }
-    }
-
-    Ok(dispatched)
+    .await
 }
 
 async fn ensure_consumer_group(redis: &ConnectionManager) {
@@ -927,6 +1091,7 @@ pub fn spawn_reconciler(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cursor = None;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => {
@@ -934,17 +1099,33 @@ pub fn spawn_reconciler(
                     break;
                 }
                 () = dispatch_wake.notified() => {
-                    if let Err(err) =
-                        reconcile_unassigned_orders(&db, &redis, offer_timeout_ms, rider_offline_ms)
-                            .await
+                    if let Err(err) = reconcile_active_rider_sets(&db, &redis).await {
+                        tracing::warn!(error = %err, "active rider set repair failed");
+                    }
+                    if let Err(err) = reconcile_unassigned_orders_with_cursor(
+                        &db,
+                        &redis,
+                        offer_timeout_ms,
+                        rider_offline_ms,
+                        &mut cursor,
+                    )
+                    .await
                     {
                         tracing::warn!(error = %err, "dispatch wake reconcile failed");
                     }
                 }
                 _ = tick.tick() => {
-                    if let Err(err) =
-                        reconcile_unassigned_orders(&db, &redis, offer_timeout_ms, rider_offline_ms)
-                            .await
+                    if let Err(err) = reconcile_active_rider_sets(&db, &redis).await {
+                        tracing::warn!(error = %err, "active rider set repair failed");
+                    }
+                    if let Err(err) = reconcile_unassigned_orders_with_cursor(
+                        &db,
+                        &redis,
+                        offer_timeout_ms,
+                        rider_offline_ms,
+                        &mut cursor,
+                    )
+                    .await
                     {
                         tracing::warn!(error = %err, "dispatch reconciler failed");
                     }

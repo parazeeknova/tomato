@@ -120,6 +120,7 @@ impl TestContext {
             redis: self.redis.clone(),
             tracking_hub: tomato::tracking::TrackingHub::new(),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -133,6 +134,7 @@ impl TestContext {
             redis: self.redis.clone(),
             tracking_hub: tomato::tracking::TrackingHub::new(),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
 

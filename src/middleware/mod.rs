@@ -82,6 +82,13 @@ pub fn classify_rate_bucket(method: &Method, path: &str) -> (&'static str, i64) 
     }
 }
 
+const fn is_trusted_proxy(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
 fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crate::auth::Claims>) {
     // Match AuthUser anti-smuggling semantics: never fall back to ?token= when Authorization is
     // present.
@@ -103,14 +110,27 @@ fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crat
         return (format!("actor:{}", claims.sub), Some(claims));
     }
 
-    let key = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| "anon".to_owned(), |ip| format!("ip:{ip}"));
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    let key = peer_ip.map_or_else(
+        || "anon".to_owned(),
+        |ip| {
+            let forwarded_ip = is_trusted_proxy(ip)
+                .then(|| {
+                    req.headers()
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.split(',').next())
+                        .map(str::trim)
+                        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                })
+                .flatten();
+            format!("ip:{}", forwarded_ip.unwrap_or(ip))
+        },
+    );
     (key, None)
 }
 

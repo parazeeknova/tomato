@@ -99,8 +99,12 @@ pub struct OrderStateFact {
     pub payment_status: PaymentStatus,
     /// Elapsed seconds in the current state.
     pub elapsed_in_state_secs: i64,
+    /// Seconds elapsed since rider assignment (used for pickup delay checks).
+    pub assigned_elapsed_secs: Option<i64>,
     /// Placed timestamp.
     pub placed_at: DateTime<Utc>,
+    /// Rider assignment timestamp, if assigned.
+    pub assigned_at: Option<DateTime<Utc>>,
 }
 
 /// Tool 2 snapshot: `get_live_tracking(order_id)`.
@@ -190,7 +194,10 @@ pub const fn classify_delay(facts: &GroundedFacts) -> DelayReason {
                 }
             } else if !tracking.rider_online {
                 DelayReason::RiderOffline
-            } else if state.elapsed_in_state_secs > 600 {
+            } else if match state.assigned_elapsed_secs {
+                Some(secs) => secs > 600,
+                None => state.elapsed_in_state_secs > 600,
+            } {
                 DelayReason::RiderPickupDelay
             } else {
                 DelayReason::OnTime
@@ -318,6 +325,7 @@ async fn try_llm_answer(
         }),
     ];
 
+    let mut called_tools = std::collections::HashSet::new();
     for _step in 0..3 {
         let body = json!({
             "model": model,
@@ -354,6 +362,12 @@ async fn try_llm_answer(
                     .and_then(|f| f.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if matches!(
+                    fn_name,
+                    "get_order_state" | "get_live_tracking" | "get_dispatch_telemetry"
+                ) {
+                    called_tools.insert(fn_name.to_owned());
+                }
                 let output = execute_support_tool(fn_name, facts);
                 messages.push(json!({
                     "role": "tool",
@@ -362,6 +376,10 @@ async fn try_llm_answer(
                 }));
             }
             continue;
+        }
+
+        if called_tools.len() < 3 {
+            return None;
         }
 
         return message
@@ -444,13 +462,19 @@ async fn collect_grounded_facts(
         .fetch_one(&state.db)
         .await?;
 
+    let assigned_elapsed_secs = row
+        .assigned_at
+        .map(|ts| (Utc::now() - ts).num_seconds().max(0));
+
     Ok(GroundedFacts {
         order_state: OrderStateFact {
             order_id: row.id,
             status,
             payment_status,
             elapsed_in_state_secs,
+            assigned_elapsed_secs,
             placed_at: row.placed_at,
+            assigned_at: row.assigned_at,
         },
         live_tracking: LiveTrackingFact {
             rider_id: row.rider_id,
@@ -570,7 +594,9 @@ mod tests {
                 status,
                 payment_status: payment,
                 elapsed_in_state_secs: elapsed,
+                assigned_elapsed_secs: rider_id.map(|_| elapsed),
                 placed_at: Utc::now(),
+                assigned_at: rider_id.map(|_| Utc::now()),
             },
             live_tracking: LiveTrackingFact {
                 rider_id,

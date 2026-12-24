@@ -411,6 +411,7 @@ async fn update_location(
     AppPath(rider_id): AppPath<Uuid>,
     AppJson(req): AppJson<UpdateLocationRequest>,
 ) -> Result<(StatusCode, Json<UpdateLocationResponse>), AppError> {
+    user.require_roles(&[crate::auth::Role::Rider, crate::auth::Role::Admin])?;
     user.require_self_or_admin(rider_id)?;
     validate_location(&req)?;
 
@@ -483,8 +484,27 @@ async fn update_location(
     ))
 }
 
+/// Atomically removes a rider from heartbeat and GEO sets only if their current heartbeat score is
+/// still `<= cutoff_ms` (preventing races with fresh pings arriving mid-sweep).
+const SWEEP_STALE_RIDER_LUA: &str = r"
+local hb_key = KEYS[1]
+local geo_key = KEYS[2]
+local cutoff = tonumber(ARGV[1])
+local removed = 0
+for i = 2, #ARGV do
+    local member = ARGV[i]
+    local score = redis.call('ZSCORE', hb_key, member)
+    if score and tonumber(score) <= cutoff then
+        redis.call('ZREM', geo_key, member)
+        redis.call('ZREM', hb_key, member)
+        removed = removed + 1
+    end
+end
+return removed
+";
+
 /// Removes riders whose heartbeat is older than `rider_offline_ms` from both `riders:geo` and
-/// `riders:heartbeat`.
+/// `riders:heartbeat` atomically.
 ///
 /// # Errors
 ///
@@ -493,6 +513,9 @@ pub async fn sweep_offline_riders(
     redis: &ConnectionManager,
     rider_offline_ms: u64,
 ) -> Result<usize, AppError> {
+    static SCRIPT: std::sync::LazyLock<redis::Script> =
+        std::sync::LazyLock::new(|| redis::Script::new(SWEEP_STALE_RIDER_LUA));
+
     let cutoff_ms =
         now_epoch_ms().saturating_sub(i64::try_from(rider_offline_ms).unwrap_or(i64::MAX));
     let mut conn = redis.clone();
@@ -510,18 +533,20 @@ pub async fn sweep_offline_riders(
         return Ok(0);
     }
 
-    let mut pipe = redis::pipe();
+    let mut invocation = SCRIPT.prepare_invoke();
+    invocation
+        .key(RIDERS_HEARTBEAT_KEY)
+        .key(RIDERS_GEO_KEY)
+        .arg(cutoff_ms);
     for member in &stale {
-        pipe.cmd("ZREM").arg(RIDERS_GEO_KEY).arg(member).ignore();
-        pipe.cmd("ZREM")
-            .arg(RIDERS_HEARTBEAT_KEY)
-            .arg(member)
-            .ignore();
+        invocation.arg(member);
     }
-    pipe.query_async::<()>(&mut conn).await?;
+    let removed: usize = invocation.invoke_async(&mut conn).await?;
 
-    tracing::info!(swept = stale.len(), "swept offline riders from Redis GEO");
-    Ok(stale.len())
+    if removed > 0 {
+        tracing::info!(swept = removed, "swept offline riders from Redis GEO");
+    }
+    Ok(removed)
 }
 
 /// Spawns the supervised offline-rider sweeper running every 5 seconds.

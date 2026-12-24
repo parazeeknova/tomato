@@ -15,7 +15,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let metrics_task =
         spawn_runtime_metrics_collector(config.metrics_log_interval_secs, shutdown.clone());
 
-    let state = connect_state(Arc::clone(&config)).await?;
+    let mut state = connect_state(Arc::clone(&config)).await?;
+    state.shutdown = shutdown.clone();
     let dispatch_flusher_task = tomato::orders::spawn_dispatch_outbox_flusher(
         state.db.clone(),
         state.redis.clone(),
@@ -69,12 +70,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     let shutdown_clone = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            shutdown_clone.cancel();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_clone.cancel();
+    })
+    .await?;
 
     let _ = tracking_pubsub_task.await;
     let _ = reconciler_task.await;

@@ -54,6 +54,8 @@ pub struct AppState {
     pub tracking_hub: tracking::TrackingHub,
     /// Signal waking the dispatch reconciler immediately when a rider frees a capacity slot.
     pub dispatch_wake: Arc<tokio::sync::Notify>,
+    /// Shared shutdown token so long-lived SSE streams terminate cleanly on graceful shutdown.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl fmt::Debug for AppState {
@@ -109,6 +111,7 @@ pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError>
         redis,
         tracking_hub: tracking::TrackingHub::new(),
         dispatch_wake: Arc::new(tokio::sync::Notify::new()),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 

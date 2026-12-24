@@ -91,6 +91,25 @@ impl Drop for SubscriptionGuard {
     }
 }
 
+struct ShutdownStream<S> {
+    inner: std::pin::Pin<Box<S>>,
+    shutdown: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+}
+
+impl<S: tokio_stream::Stream> tokio_stream::Stream for ShutdownStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.shutdown.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
 /// Spawns the single shared Redis `PSUBSCRIBE order:track:*` multiplexer task.
 #[must_use]
 pub fn spawn_pubsub_multiplexer(
@@ -113,19 +132,41 @@ pub fn spawn_pubsub_multiplexer(
                 break;
             }
 
-            let mut pubsub = match client.get_async_pubsub().await {
-                Ok(p) => p,
-                Err(err) => {
+            let connect_res = tokio::select! {
+                () = shutdown.cancelled() => {
+                    tracing::debug!("tracking pubsub multiplexer stopped during connect");
+                    return;
+                }
+                res = tokio::time::timeout(Duration::from_secs(5), client.get_async_pubsub()) => res,
+            };
+            let mut pubsub = match connect_res {
+                Ok(Ok(p)) => p,
+                Ok(Err(err)) => {
                     tracing::warn!(error = %err, "failed to open Redis pubsub connection; retrying");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        () = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                },
+                Err(_) => {
+                    tracing::warn!("timed out opening Redis pubsub connection; retrying");
                     continue;
                 },
             };
 
-            if let Err(err) = pubsub.psubscribe("order:track:*").await {
-                tracing::warn!(error = %err, "PSUBSCRIBE order:track:* failed; retrying");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                continue;
+            let sub_res = tokio::select! {
+                () = shutdown.cancelled() => {
+                    tracing::debug!("tracking pubsub multiplexer stopped during subscribe");
+                    return;
+                }
+                res = tokio::time::timeout(Duration::from_secs(5), pubsub.psubscribe("order:track:*")) => res,
+            };
+            if !matches!(sub_res, Ok(Ok(()))) {
+                tracing::warn!("PSUBSCRIBE order:track:* failed or timed out; retrying");
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                }
             }
 
             tracing::debug!("tracking PSUBSCRIBE order:track:* active");
@@ -224,19 +265,27 @@ async fn track_order(
     user: AuthUser,
     AppPath(order_id): AppPath<Uuid>,
 ) -> Result<Response, AppError> {
-    let Some(row) = OrderRow::fetch_by_id(&state.db, order_id).await? else {
+    let Some(initial_auth_row) = OrderRow::fetch_by_id(&state.db, order_id).await? else {
         return Err(AppError::not_found("Order not found"));
     };
+    user.require_order_participant(
+        initial_auth_row.customer_id,
+        initial_auth_row.restaurant_id,
+        initial_auth_row.rider_id,
+    )?;
 
-    user.require_order_participant(row.customer_id, row.restaurant_id, row.rider_id)?;
-
-    // Subscribe BEFORE building the snapshot so no event published concurrently is lost.
-    // Guard drops immediately when the SSE response stream is dropped on client disconnect.
+    // Subscribe AFTER authorization and BEFORE fetching the authoritative snapshot row so no
+    // state transition committed between DB read and subscription is ever lost. Guard drops on any
+    // early error or client disconnect.
     let rx = state.tracking_hub.subscribe(order_id);
     let guard = SubscriptionGuard {
         hub: state.tracking_hub.clone(),
         order_id,
     };
+    let Some(row) = OrderRow::fetch_by_id(&state.db, order_id).await? else {
+        return Err(AppError::not_found("Order not found"));
+    };
+    user.require_order_participant(row.customer_id, row.restaurant_id, row.rider_id)?;
     let initial = build_initial_snapshot(&state, &row).await?;
 
     let initial_stream = tokio_stream::once(Ok::<Event, Infallible>(
@@ -249,7 +298,11 @@ async fn track_order(
         })
     });
 
-    let combined = initial_stream.chain(live_stream);
+    let shutdown_fut = Box::pin(state.shutdown.clone().cancelled_owned());
+    let combined = ShutdownStream {
+        inner: Box::pin(initial_stream.chain(live_stream)),
+        shutdown: shutdown_fut,
+    };
     let sse = Sse::new(combined).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

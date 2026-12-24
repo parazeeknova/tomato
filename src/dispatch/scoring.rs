@@ -79,13 +79,17 @@ impl SurgeSnapshot {
 
 /// Evaluates whether a new order can be batched onto a rider already holding one active order.
 ///
+/// Accounts for whether the existing order is already `PICKED_UP` and checks all valid
+/// pickup-before-dropoff stop orderings.
+///
 /// Returns `Some(detour_km)` when pickup separation is `<= 1.5 km` and the best stop-order detour
 /// does not exceed `detour_limit_km`, otherwise `None`.
 #[must_use]
-pub fn evaluate_batch_detour_km(
+pub fn evaluate_batch_detour_for_phase_km(
     rider_loc: GeoPoint,
     existing_pickup: GeoPoint,
     existing_dropoff: GeoPoint,
+    existing_picked_up: bool,
     new_pickup: GeoPoint,
     new_dropoff: GeoPoint,
     detour_limit_km: f64,
@@ -95,23 +99,69 @@ pub fn evaluate_batch_detour_km(
         return None;
     }
 
-    // Baseline distance if the rider only served the existing order.
-    let base_route =
-        haversine_km(rider_loc, existing_pickup) + haversine_km(existing_pickup, existing_dropoff);
+    let (base_route, best_route) = if existing_picked_up {
+        // Existing pickup leg is already completed; only the remaining dropoff is in the baseline.
+        let base = haversine_km(rider_loc, existing_dropoff);
+        let r1 = haversine_km(rider_loc, new_pickup)
+            + haversine_km(new_pickup, new_dropoff)
+            + haversine_km(new_dropoff, existing_dropoff);
+        let r2 = haversine_km(rider_loc, new_pickup)
+            + haversine_km(new_pickup, existing_dropoff)
+            + haversine_km(existing_dropoff, new_dropoff);
+        let r3 = haversine_km(rider_loc, existing_dropoff)
+            + haversine_km(existing_dropoff, new_pickup)
+            + haversine_km(new_pickup, new_dropoff);
+        (base, r1.min(r2).min(r3))
+    } else {
+        let base = haversine_km(rider_loc, existing_pickup)
+            + haversine_km(existing_pickup, existing_dropoff);
+        // Evaluate all valid stop orderings where each pickup precedes its own dropoff.
+        let r_ex_new_ex_new = haversine_km(rider_loc, existing_pickup)
+            + pickup_gap_km
+            + haversine_km(new_pickup, existing_dropoff)
+            + haversine_km(existing_dropoff, new_dropoff);
+        let r_ex_new_new_ex = haversine_km(rider_loc, existing_pickup)
+            + pickup_gap_km
+            + haversine_km(new_pickup, new_dropoff)
+            + haversine_km(new_dropoff, existing_dropoff);
+        let r_new_ex_ex_new = haversine_km(rider_loc, new_pickup)
+            + pickup_gap_km
+            + haversine_km(existing_pickup, existing_dropoff)
+            + haversine_km(existing_dropoff, new_dropoff);
+        let r_new_ex_new_ex = haversine_km(rider_loc, new_pickup)
+            + pickup_gap_km
+            + haversine_km(existing_pickup, new_dropoff)
+            + haversine_km(new_dropoff, existing_dropoff);
+        let best = r_ex_new_ex_new
+            .min(r_ex_new_new_ex)
+            .min(r_new_ex_ex_new)
+            .min(r_new_ex_new_ex);
+        (base, best)
+    };
 
-    // Evaluate both sensible pickup-first dropoff orderings and pick the shorter detour.
-    let route_a = haversine_km(rider_loc, existing_pickup)
-        + pickup_gap_km
-        + haversine_km(new_pickup, existing_dropoff)
-        + haversine_km(existing_dropoff, new_dropoff);
-    let route_b = haversine_km(rider_loc, existing_pickup)
-        + pickup_gap_km
-        + haversine_km(new_pickup, new_dropoff)
-        + haversine_km(new_dropoff, existing_dropoff);
-
-    let best_route = route_a.min(route_b);
     let detour_km = (best_route - base_route).max(0.0);
     (detour_km <= detour_limit_km).then_some(detour_km)
+}
+
+/// Evaluates whether a new order can be batched onto a rider already holding one `READY` order.
+#[must_use]
+pub fn evaluate_batch_detour_km(
+    rider_loc: GeoPoint,
+    existing_pickup: GeoPoint,
+    existing_dropoff: GeoPoint,
+    new_pickup: GeoPoint,
+    new_dropoff: GeoPoint,
+    detour_limit_km: f64,
+) -> Option<f64> {
+    evaluate_batch_detour_for_phase_km(
+        rider_loc,
+        existing_pickup,
+        existing_dropoff,
+        false,
+        new_pickup,
+        new_dropoff,
+        detour_limit_km,
+    )
 }
 
 #[cfg(test)]

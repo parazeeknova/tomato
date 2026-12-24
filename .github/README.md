@@ -203,7 +203,7 @@ Measured on `--release` binaries (`tomato_server` `9.6M`, `simulate` `5.5M`) aga
 | `active_order_count_sum == assigned_incomplete` | **`0 == 0`** | Open FDs (`idle` → `peak` → `end`) | `17` → `1,050` → **`45`** |
 | `expired_offers` re-dispatched / `support_classifications` | `5,193` / `20` | `/metrics` size / `ERROR` / `WARN` / `SIGTERM` | `24.6 KB` / **`0`** / **`0`** / **`0`** |
 
-<sub>HTTP status totals across `220,944` requests: `210,727` `200`, `10,000` `201`, `28` `409` (legitimate expired-offer rejections), `189` `429` (`0.08%` rate-limit hits during wave 18), and **`0` `5xx`**. Fixed Prometheus buckets keep `/metrics` O(1); `VmRSS` plateaus flat after warm-up (glibc arena high-watermark, no leak).</sub>
+<sub>HTTP status totals across `220,944` requests: `210,727` `200`, `10,000` `201`, `28` `409` (legitimate expired-offer rejections), `189` `429` (`0.08%` rate-limit hits during wave 18), and **`0` `5xx`**. Fixed Prometheus buckets keep each histogram series at a constant size; `/metrics` grows with the number of distinct `method`/`path`/`status` label sets. `VmRSS` plateaus flat after warm-up (glibc arena high-watermark, no leak).</sub>
 
 ---
 

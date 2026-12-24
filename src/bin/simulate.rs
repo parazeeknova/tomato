@@ -91,16 +91,23 @@ fn unix_now_secs() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
+fn record_failure(stats: &SimStats, op: &str, id: &str, reason: impl std::fmt::Display) {
+    stats.failures.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(op, id, error = %reason, "simulator operation failed");
+}
+
+#[allow(clippy::too_many_lines)]
 async fn place_pay_ready_order(
     client: &reqwest::Client,
     base_url: &str,
     webhook_secret: &str,
     customer: &SeededActor,
     restaurant: &SeededActor,
+    ready_times: &Mutex<std::collections::HashMap<Uuid, Instant>>,
     stats: &SimStats,
-) -> Option<(Uuid, Instant)> {
+) -> Option<Uuid> {
     let idem_key = format!("sim-{}", Uuid::new_v4());
-    let create_resp = client
+    let create_resp = match client
         .post(format!("{base_url}/api/orders"))
         .bearer_auth(&customer.token)
         .header("Idempotency-Key", idem_key)
@@ -110,52 +117,142 @@ async fn place_pay_ready_order(
         }))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            record_failure(stats, "create_order", &customer.id.to_string(), err);
+            return None;
+        },
+    };
     if !create_resp.status().is_success() {
-        stats.failures.fetch_add(1, Ordering::Relaxed);
+        record_failure(
+            stats,
+            "create_order_status",
+            &customer.id.to_string(),
+            create_resp.status(),
+        );
         return None;
     }
-    let created: Value = create_resp.json().await.ok()?;
-    let order_id = Uuid::parse_str(created.get("id")?.as_str()?).ok()?;
+    let created: Value = match create_resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            record_failure(stats, "create_order_decode", &customer.id.to_string(), err);
+            return None;
+        },
+    };
+    let Some(order_id) = created
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        record_failure(
+            stats,
+            "create_order_id",
+            &customer.id.to_string(),
+            "missing or invalid order id",
+        );
+        return None;
+    };
     stats.orders_placed.fetch_add(1, Ordering::Relaxed);
 
-    let wh_bytes = serde_json::to_vec(&json!({
+    let wh_bytes = match serde_json::to_vec(&json!({
         "id": format!("sim_evt_{}", Uuid::new_v4()),
         "type": "payment.succeeded",
         "data": { "order_id": order_id, "amount": 12.0 }
-    }))
-    .ok()?;
+    })) {
+        Ok(b) => b,
+        Err(err) => {
+            record_failure(stats, "webhook_encode", &order_id.to_string(), err);
+            return None;
+        },
+    };
     let ts = unix_now_secs();
-    let v1 = compute_hmac_hex(webhook_secret, ts, &wh_bytes).ok()?;
-    let wh_resp = client
+    let v1 = match compute_hmac_hex(webhook_secret, ts, &wh_bytes) {
+        Ok(sig) => sig,
+        Err(err) => {
+            record_failure(stats, "webhook_sign", &order_id.to_string(), err);
+            return None;
+        },
+    };
+    let wh_resp = match client
         .post(format!("{base_url}/api/payments/webhook"))
         .header("X-Signature", format!("t={ts},v1={v1}"))
         .header("Content-Type", "application/json")
         .body(wh_bytes)
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            record_failure(stats, "webhook_send", &order_id.to_string(), err);
+            return None;
+        },
+    };
     if !wh_resp.status().is_success() {
-        stats.failures.fetch_add(1, Ordering::Relaxed);
+        record_failure(
+            stats,
+            "webhook_status",
+            &order_id.to_string(),
+            wh_resp.status(),
+        );
         return None;
     }
 
-    let ready_resp = client
+    // Record start timestamp BEFORE sending READY so a fast rider accept never misses the sample.
+    ready_times.lock().await.insert(order_id, Instant::now());
+    let ready_resp = match client
         .post(format!("{base_url}/api/orders/{order_id}/status"))
         .bearer_auth(&restaurant.token)
         .json(&json!({ "status": "READY" }))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            ready_times.lock().await.remove(&order_id);
+            record_failure(stats, "ready_send", &order_id.to_string(), err);
+            return None;
+        },
+    };
     if !ready_resp.status().is_success() {
-        stats.failures.fetch_add(1, Ordering::Relaxed);
+        ready_times.lock().await.remove(&order_id);
+        record_failure(
+            stats,
+            "ready_status",
+            &order_id.to_string(),
+            ready_resp.status(),
+        );
         return None;
     }
     stats.orders_ready.fetch_add(1, Ordering::Relaxed);
-    Some((order_id, Instant::now()))
+    Some(order_id)
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn send_rider_ping(
+    client: &reqwest::Client,
+    base_url: &str,
+    rider: &SeededRider,
+    stats: &SimStats,
+) {
+    match client
+        .post(format!("{base_url}/api/riders/{}/location", rider.id))
+        .bearer_auth(&rider.token)
+        .json(&json!({ "lat": 12.974, "lng": 77.596, "speed_kmh": 24.0 }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {},
+        Ok(resp) => record_failure(
+            stats,
+            "location_status",
+            &rider.id.to_string(),
+            resp.status(),
+        ),
+        Err(err) => record_failure(stats, "location_send", &rider.id.to_string(), err),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_rider_loop(
     client: reqwest::Client,
     base_url: String,
@@ -167,25 +264,50 @@ async fn run_rider_loop(
     deadline: Instant,
 ) {
     let mut dropped_seen = std::collections::HashSet::new();
+    let mut last_ping = Instant::now();
     while Instant::now() < deadline {
-        let offers_resp = client
+        if last_ping.elapsed() >= Duration::from_secs(10) {
+            send_rider_ping(&client, &base_url, &rider, &stats).await;
+            last_ping = Instant::now();
+        }
+
+        let resp = match client
             .get(format!("{base_url}/api/riders/{}/offers", rider.id))
             .bearer_auth(&rider.token)
             .send()
-            .await;
-
-        let Ok(resp) = offers_resp else {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                record_failure(&stats, "offers_send", &rider.id.to_string(), err);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            },
         };
         if !resp.status().is_success() {
+            record_failure(
+                &stats,
+                "offers_status",
+                &rider.id.to_string(),
+                resp.status(),
+            );
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         }
-        let Ok(body) = resp.json::<Value>().await else {
-            continue;
+        let body = match resp.json::<Value>().await {
+            Ok(v) => v,
+            Err(err) => {
+                record_failure(&stats, "offers_decode", &rider.id.to_string(), err);
+                continue;
+            },
         };
         let Some(offers) = body.get("offers").and_then(Value::as_array) else {
+            record_failure(
+                &stats,
+                "offers_shape",
+                &rider.id.to_string(),
+                "missing offers array",
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
@@ -211,7 +333,7 @@ async fn run_rider_loop(
                 continue;
             }
 
-            let Ok(accept) = client
+            let accept = match client
                 .post(format!(
                     "{base_url}/api/riders/{}/offers/{offer_id}/accept",
                     rider.id
@@ -219,10 +341,25 @@ async fn run_rider_loop(
                 .bearer_auth(&rider.token)
                 .send()
                 .await
-            else {
-                continue;
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    record_failure(&stats, "accept_send", &offer_id.to_string(), err);
+                    continue;
+                },
             };
-            if !accept.status().is_success() {
+            let accept_status = accept.status();
+            if !accept_status.is_success() {
+                // Expected expiry / already-assigned races return 409; log anything else as
+                // failure.
+                if accept_status != reqwest::StatusCode::CONFLICT {
+                    record_failure(
+                        &stats,
+                        "accept_status",
+                        &offer_id.to_string(),
+                        accept_status,
+                    );
+                }
                 continue;
             }
             stats.offers_accepted.fetch_add(1, Ordering::Relaxed);
@@ -233,12 +370,8 @@ async fn run_rider_loop(
                 stats.dispatch_latencies_ms.lock().await.push(ms);
             }
 
-            let _ = client
-                .post(format!("{base_url}/api/riders/{}/location", rider.id))
-                .bearer_auth(&rider.token)
-                .json(&json!({ "lat": 12.974, "lng": 77.596, "speed_kmh": 24.0 }))
-                .send()
-                .await;
+            send_rider_ping(&client, &base_url, &rider, &stats).await;
+            last_ping = Instant::now();
 
             let picked = client
                 .post(format!("{base_url}/api/orders/{order_id}/status"))
@@ -247,7 +380,7 @@ async fn run_rider_loop(
                 .send()
                 .await;
             if !picked.is_ok_and(|r| r.status().is_success()) {
-                stats.failures.fetch_add(1, Ordering::Relaxed);
+                record_failure(&stats, "picked_up", &order_id.to_string(), "failed");
                 continue;
             }
 
@@ -260,7 +393,7 @@ async fn run_rider_loop(
             if delivered.is_ok_and(|r| r.status().is_success()) {
                 stats.orders_delivered.fetch_add(1, Ordering::Relaxed);
             } else {
-                stats.failures.fetch_add(1, Ordering::Relaxed);
+                record_failure(&stats, "delivered", &order_id.to_string(), "failed");
             }
         }
 
@@ -351,10 +484,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let rt = Arc::clone(&ready_times);
         let sample_slot = Arc::clone(&sample_order_id);
         order_handles.push(tokio::spawn(async move {
-            if let Some((order_id, t_ready)) =
-                place_pay_ready_order(&c, &url, &secret, &cust, &rest, &st).await
+            if let Some(order_id) =
+                place_pay_ready_order(&c, &url, &secret, &cust, &rest, &rt, &st).await
             {
-                rt.lock().await.insert(order_id, t_ready);
                 if idx == 0 {
                     *sample_slot.lock().await = Some(order_id);
                 }
@@ -434,8 +566,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "simulation complete"
     );
 
-    if failures > 0 && delivered == 0 {
-        return Err("simulation failed: zero orders delivered".into());
+    if args.orders > 0
+        && (placed < args.orders
+            || ready < args.orders
+            || accepted < args.orders
+            || delivered < args.orders
+            || failures > 0)
+    {
+        return Err(format!(
+            "simulation incomplete: target={} placed={placed} ready={ready} accepted={accepted} delivered={delivered} failures={failures}",
+            args.orders
+        )
+        .into());
     }
     Ok(())
 }
