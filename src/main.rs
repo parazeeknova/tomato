@@ -15,10 +15,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let metrics_task =
         spawn_runtime_metrics_collector(config.metrics_log_interval_secs, shutdown.clone());
 
-    let state = connect_state(Arc::clone(&config)).await?;
+    let mut state = connect_state(Arc::clone(&config)).await?;
+    state.shutdown = shutdown.clone();
     let dispatch_flusher_task = tomato::orders::spawn_dispatch_outbox_flusher(
         state.db.clone(),
         state.redis.clone(),
+        shutdown.clone(),
+    );
+    let offline_sweeper_task = tomato::locations::spawn_offline_sweeper(
+        state.redis.clone(),
+        config.rider_offline_ms,
+        shutdown.clone(),
+    );
+    let dispatch_worker_task = tomato::dispatch::spawn_dispatch_worker(
+        state.db.clone(),
+        config.redis_url.clone(),
+        state.redis.clone(),
+        config.offer_timeout_ms,
+        config.rider_offline_ms,
+        shutdown.clone(),
+    );
+    let timeout_sweeper_task = tomato::dispatch::spawn_timeout_sweeper(
+        state.db.clone(),
+        state.redis.clone(),
+        shutdown.clone(),
+    );
+    let reconciler_task = tomato::dispatch::spawn_reconciler(
+        state.db.clone(),
+        state.redis.clone(),
+        config.offer_timeout_ms,
+        config.rider_offline_ms,
+        state.dispatch_wake.clone(),
+        shutdown.clone(),
+    );
+    let tracking_pubsub_task = tomato::tracking::spawn_pubsub_multiplexer(
+        config.redis_url.clone(),
+        state.tracking_hub.clone(),
         shutdown.clone(),
     );
     let bind_addr = config.bind_addr();
@@ -38,13 +70,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     let shutdown_clone = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            shutdown_clone.cancel();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_clone.cancel();
+    })
+    .await?;
 
+    let _ = tracking_pubsub_task.await;
+    let _ = reconciler_task.await;
+    let _ = timeout_sweeper_task.await;
+    let _ = dispatch_worker_task.await;
+    let _ = offline_sweeper_task.await;
     let _ = dispatch_flusher_task.await;
     let _ = metrics_task.await;
     telemetry_guard.shutdown();

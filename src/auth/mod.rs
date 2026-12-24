@@ -214,6 +214,14 @@ pub fn issue_token_with_ttl(
 ///
 /// Returns [`AppError::Unauthorized`] with `TOKEN_EXPIRED` or `INVALID_TOKEN`.
 pub fn verify_token(token: &str, secret: &str) -> Result<Claims, AppError> {
+    static VALIDATION: std::sync::LazyLock<Validation> = std::sync::LazyLock::new(|| {
+        let mut v = Validation::new(Algorithm::HS256);
+        v.validate_exp = true;
+        v.leeway = JWT_LEEWAY_SECS;
+        v.set_required_spec_claims(&["exp", "sub", "iat"]);
+        v
+    });
+
     if token.is_empty()
         || token.len() > MAX_TOKEN_BYTES
         || token
@@ -236,12 +244,7 @@ pub fn verify_token(token: &str, secret: &str) -> Result<Claims, AppError> {
     let key = DecodingKey::from_secret(secret.as_bytes())
         .map_err(|_| AppError::unauthorized("INVALID_TOKEN", "Invalid authentication token"))?;
 
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = true;
-    validation.leeway = JWT_LEEWAY_SECS;
-    validation.set_required_spec_claims(&["exp", "sub", "iat"]);
-
-    let data = decode::<Claims>(token, &key, &validation).map_err(|err| {
+    let data = decode::<Claims>(token, &key, &VALIDATION).map_err(|err| {
         if *err.kind() == jsonwebtoken::errors::ErrorKind::ExpiredSignature {
             AppError::unauthorized("TOKEN_EXPIRED", "Authentication token has expired")
         } else {
@@ -339,6 +342,13 @@ impl FromRequestParts<AppState> for AuthUser {
         state: &AppState,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
         let result = (|| {
+            if let Some(claims) = parts.extensions.get::<Claims>() {
+                return Ok(Self {
+                    id: claims.sub,
+                    role: claims.role,
+                });
+            }
+
             // If an Authorization header is present, NEVER fall back to `?token=`.
             let token = match parts.headers.get(AUTHORIZATION) {
                 Some(header_val) => {

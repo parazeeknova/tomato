@@ -53,7 +53,17 @@ pub fn init_prometheus_recorder() -> Option<PrometheusHandle> {
         return Some(handle.clone());
     }
 
-    let handle = match PrometheusBuilder::new().install_recorder() {
+    let buckets = [
+        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+    ];
+    let builder = match PrometheusBuilder::new().set_buckets(&buckets) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "invalid prometheus histogram buckets; using defaults");
+            PrometheusBuilder::new()
+        },
+    };
+    let handle = match builder.install_recorder() {
         Ok(h) => h,
         Err(err) => {
             tracing::warn!(error = %err, "prometheus recorder already installed or failed to init");

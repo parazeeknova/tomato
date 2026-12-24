@@ -130,9 +130,16 @@ All errors use a single envelope:
 | `GET /api/riders/{id}/offers` | `rider` (self), `admin` | Active non-expired dispatch offers |
 | `POST /api/riders/{id}/offers/{offer_id}/accept` | `rider` (self), `admin` | Lock-ordered atomic offer acceptance |
 | `POST /api/payments/webhook` | HMAC (`X-Signature`) | Raw-body verified & deduplicated payment webhook |
-| `POST /api/support/ask` | Owner / Assigned / `admin` | Grounded Meta Muse Ember 1.1 Q&A + `delay_reason` |
-| `GET /api/ops/surge` | `admin` | Live demand/supply ratio & surge state |
-| `POST /api/eval/actors` | Eval hook | Seeds actors + JWTs near `{lat, lng}` |
+| `POST /api/support/ask` | Owner / Assigned / `admin` | Grounded Meta Muse Ember 1.1 tool-calling Q&A + `delay_reason` |
+| `GET /api/dispatch/surge` | Public | Live demand/supply ratio & surge state |
+| `POST /api/eval/actors` | Eval hook (`ENABLE_EVAL_HOOKS`) | Seeds actors + JWTs near `{lat, lng}` |
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Automated Test Hooks & SSE Contract
+
+- **`POST /api/eval/actors`** (404 unless `ENABLE_EVAL_HOOKS=true`): accepts `{"riders", "restaurants", "customers", "near": {"lat", "lng"}, "rider_capacity"}` and returns `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}` with riders seeded online in Redis GEO + heartbeat.
+- **`GET /api/riders/{id}/offers`**: returns `{"offers": [{"offer_id", "order_id"}]}` (strictly `PENDING` and unexpired).
+- **`POST /api/payments/webhook`**: verifies `X-Signature: t=<unix_sec>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` over raw bytes with ±300s replay window (default secret `whsec_aiopen_r2_test`).
+- **`GET /api/orders/{id}/track` (SSE)**: accepts `Authorization: Bearer <jwt>` or `?token=<jwt>`, streams `event: tracking_update` JSON frames (`event_type`, `order_id`, `status`, `payment_status`, `rider_id`, `rider_location`, `speed_kmh`, `eta_seconds`, `timestamp`) with an immediate snapshot and 15s keep-alive comments.
 
 ---
 
@@ -152,6 +159,51 @@ just deny
 # 100-rider / 300-order concurrency simulator
 just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-secs 120
 ```
+
+---
+
+## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Benchmarks
+
+Measured on `--release` binaries (`tomato_server` `9.6M`, `simulate` `5.5M`) against `postgres:19-alpine` and `redis:8.6-alpine` across **20 waves × 500 orders** (`150` riders/wave, **`10,000` orders total**, **`220,944` HTTP requests**, `drop_rate=0.05`, `offer_timeout_ms=1500`, `4`-vCPU host).
+
+<p align="center">
+  <img src="./assets/tomato_bench_runs.svg" alt="Tomato Live 10K Load Test — 10,000/10,000 Orders Delivered, 220.9k HTTP Requests, Zero 5xx/Errors" width="640">
+</p>
+
+<p align="center">
+  <img src="./assets/tomato_bench_latency.svg" alt="Tomato Live 10K Endpoint Latency — p50 and p90 Log-Scale Profile" width="640">
+</p>
+
+<p align="center">
+  <img src="./assets/tomato_bench_resources.svg" alt="Tomato Live 10K CPU and Memory Utilization — Peak 87% of 1 Core, 825 MB RSS Plateau, 5.79 MB Redis Peak" width="640">
+</p>
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 10K Endpoint Latency Matrix (Bucket-Interpolated)
+
+| Endpoint | `n` | Avg (ms) | `p50` (ms) | `p90` (ms) | `p99` (ms) | Status |
+|---|---:|---:|---:|---:|---:|---|
+| `GET /api/riders/{id}/offers` | `150,751` | `21.31` | `2.07` | `4.82` | `477.58` | `200` |
+| `POST /api/riders/{id}/location` | `10,000` | `5.67` | `5.28` | `9.57` | `22.58` | `200` |
+| `POST /api/riders/{id}/offers/{offer_id}/accept` | `10,032` | `16.57` | `16.71` | `24.67` | `49.82` | `200` / `409` *(28 late)* |
+| `POST /api/orders/{id}/status` | `30,000` | `276.66` | `18.99` | `873.22` | `3,129.68` | `200` |
+| `POST /api/orders` *(500-way burst)* | `10,000` | `341.48` | `321.87` | `688.63` | `1,789.10` | `201` |
+| `POST /api/payments/webhook` *(500-way burst)* | `10,000` | `467.35` | `410.26` | `791.81` | `1,557.14` | `200` |
+| `GET /api/dispatch/surge` | `20` | `2.96` | `2.50` | `6.67` | `9.67` | `200` |
+| `POST /api/support/ask` | `20` | `16.99` | `12.73` | `23.64` | `220.00` | `200` |
+| `GET /api/orders/{id}/track` (SSE init) | `100` | `273.17` | `216.95` | `454.55` | `2,125.00` | `200` |
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> ACID Invariants & Resource Footprint (`10,000` Orders)
+
+| Check | Result | Resource / Runtime | Value |
+|---|---|---|---:|
+| `orders_total` / `delivered` | **`10,000` / `10,000`** | Total Wall / Avg Rate | `476.2s` / `464 req/s` |
+| `double_accepted_offers` | **`0`** | CPU (`avg` / `peak`, 1 core = 100%) | **`37.9%` / `87.2%`** |
+| `double_pending_offers` | **`0`** | `VmRSS` (`idle` → `peak` → `end`) | `9.6` → `825.2` → `822.1 MB` |
+| `capacity_violations` | **`0`** | Redis `used` / `peak` (`4` clients, `1` `PSUBSCRIBE`) | **`4.48 MB` / `5.79 MB`** |
+| `active_order_count_sum == assigned_incomplete` | **`0 == 0`** | Open FDs (`idle` → `peak` → `end`) | `17` → `1,050` → **`45`** |
+| `expired_offers` re-dispatched / `support_classifications` | `5,193` / `20` | `/metrics` size / `ERROR` / `WARN` / `SIGTERM` | `24.6 KB` / **`0`** / **`0`** / **`0`** |
+
+<sub>HTTP status totals across `220,944` requests: `210,727` `200`, `10,000` `201`, `28` `409` (legitimate expired-offer rejections), `189` `429` (`0.08%` rate-limit hits during wave 18), and **`0` `5xx`**. Fixed Prometheus buckets keep each histogram series at a constant size; `/metrics` grows with the number of distinct `method`/`path`/`status` label sets. `VmRSS` plateaus flat after warm-up (glibc arena high-watermark, no leak).</sub>
 
 ---
 

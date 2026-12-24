@@ -50,6 +50,12 @@ pub struct AppState {
     pub db: PgPool,
     /// Multiplexed auto-reconnecting Redis 8.6 connection manager.
     pub redis: ConnectionManager,
+    /// Shared in-memory SSE fan-out hub fed by one Redis `PSUBSCRIBE` connection.
+    pub tracking_hub: tracking::TrackingHub,
+    /// Signal waking the dispatch reconciler immediately when a rider frees a capacity slot.
+    pub dispatch_wake: Arc<tokio::sync::Notify>,
+    /// Shared shutdown token so long-lived SSE streams terminate cleanly on graceful shutdown.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl fmt::Debug for AppState {
@@ -57,6 +63,7 @@ impl fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("config", &self.config)
             .field("db_size", &self.db.size())
+            .field("active_tracking_topics", &self.tracking_hub.active_topics())
             .finish_non_exhaustive()
     }
 }
@@ -68,7 +75,7 @@ impl fmt::Debug for AppState {
 /// Returns [`AppError`] if connecting to either store or running migrations fails.
 pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError> {
     let db = PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections(32)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
         .await
@@ -98,7 +105,14 @@ pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError>
         }
     })?;
 
-    Ok(AppState { config, db, redis })
+    Ok(AppState {
+        config,
+        db,
+        redis,
+        tracking_hub: tracking::TrackingHub::new(),
+        dispatch_wake: Arc::new(tokio::sync::Notify::new()),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    })
 }
 
 /// Response body for `GET /health`.
@@ -128,7 +142,11 @@ pub struct HealthResponse {
         (name = "auth", description = "JWT identity and RBAC endpoints"),
         (name = "eval", description = "Evaluation actor seeding hooks"),
         (name = "orders", description = "Order lifecycle, state machine, and PG19 idempotency"),
-        (name = "payments", description = "Signed payment webhooks and deduplication")
+        (name = "payments", description = "Signed payment webhooks and deduplication"),
+        (name = "locations", description = "Rider GPS GEO/heartbeat ingestion and offline sweeping"),
+        (name = "dispatch", description = "Async dispatch offers, lock-ordered accept, batching, and surge"),
+        (name = "tracking", description = "SSE live tracking backed by shared PSUBSCRIBE multiplexer"),
+        (name = "support", description = "Grounded Meta Muse Ember 1.1 support and delay classification")
     )
 )]
 struct ApiDoc;
@@ -209,6 +227,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(eval::router())
         .merge(orders::router())
         .merge(payments::router())
+        .merge(locations::router())
+        .merge(dispatch::router())
+        .merge(tracking::router())
+        .merge(support::router())
         .split_for_parts();
 
     let openapi_json = api.clone();
@@ -223,6 +245,11 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .merge(Scalar::with_url("/docs", api))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::rate_limit,
+        ))
         .layer(from_fn(track_http_metrics))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {

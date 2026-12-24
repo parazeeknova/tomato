@@ -186,6 +186,48 @@ impl OrderRow {
             cancelled_at: self.cancelled_at,
         })
     }
+
+    /// Fetches an order row by ID without locking (reused across orders, tracking, and support).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] on database failure.
+    pub async fn fetch_by_id<'e, E>(executor: E, id: Uuid) -> Result<Option<Self>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let row = sqlx::query_as(
+            "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
+             pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
+             placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
+             FROM orders WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await?;
+        Ok(row)
+    }
+
+    /// Fetches and row-locks (`FOR UPDATE`) an order row inside an active transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] on database failure.
+    pub async fn fetch_for_update<'e, E>(executor: E, id: Uuid) -> Result<Option<Self>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let row = sqlx::query_as(
+            "SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
+             pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
+             placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at \
+             FROM orders WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await?;
+        Ok(row)
+    }
 }
 
 /// Validates and returns a finite, non-negative order total.
