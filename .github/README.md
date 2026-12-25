@@ -129,16 +129,16 @@ Hooks validate `snake_case` filenames, enforce `<type>[<SCOPE>]: <summary>` comm
 direnv allow      # loads flake.nix nightly toolchain, wild/mold, sccache, and layered dev defaults
 ```
 
-### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 3. Run Locally or with Docker Compose
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 3. Run
 ```bash
-# Full stack (PostgreSQL 19 + Redis 8.6 + API)
-just dev_stack
+# Recommended: auto-starts PostgreSQL 19 + Redis 8.6 if not already running,
+# runs embedded SQLx migrations on startup, and launches the API with colored dev logs + metrics snapshots
+just run        # alias: just dev
 
-# Or start dependencies only and run with colored dev logs + metrics snapshots
-just dev_up
-just migrate
-just run
+# Or run the full stack in containers (PostgreSQL 19 + Redis 8.6 + API)
+just dev_stack
 ```
+Standalone helpers remain available if you want manual control: `just dev_up`, `just dev_down`, `just dev_logs`, and `just migrate`.
 
 Once running:
 - **Health:** `http://localhost:8080/health`

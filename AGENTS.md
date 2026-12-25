@@ -8,61 +8,6 @@
 
 Strict engineering standards for all code written in this repository. Follow every rule without exception.
 
-## 1. Repository Layout
-
-```text
-├── .github/
-│   ├── README.md               # Main repository landing page
-│   └── workflows/
-│       ├── ci.yml              # Parallel cached PR/dev CI checks
-│       └── publish_image.yml   # GHCR container build & push on merge to main
-├── docs/
-│   ├── architecture.md         # Architecture, locking, dispatch, SSE, ETA
-│   └── context.md              # Master build specification & test matrix
-├── Cargo.toml                  # Workspace manifest + pinned latest deps + strict [workspace.lints]
-├── VERSION                     # Current repo version (auto-bumped per commit)
-├── rust-toolchain.toml         # Pinned nightly channel + required components
-├── rustfmt.toml                # Nightly formatting rules (style_edition = "2024")
-├── clippy.toml                 # Strict Clippy thresholds and lint configuration
-├── deny.toml                   # cargo-deny license, advisory, and ban policy
-├── taplo.toml                  # TOML formatting & lint rules
-├── bacon.toml                  # Background dev watcher configuration
-├── forge.toml                  # cargo-forge cross-platform release config
-├── flake.nix                   # Nix flake dev shell (rust-overlay nightly + tools)
-├── justfile                    # Task runner (`just check`, `just test`, `just sim`, `just dev_up`)
-├── compose.yaml                # postgres:19-alpine, redis:8.6-alpine, api dev container
-├── Dockerfile                  # cargo-chef + SQLX_OFFLINE=true
-├── .env.development            # Committed safe local dev defaults
-├── .env.example                # Template for gitignored local `.env` overrides
-├── .envrc                      # direnv (`use flake` + layered dotenv loading)
-├── .cargo/config.toml          # Fast linker config (wild/mold) + cargo aliases
-├── .config/nextest.toml        # cargo-nextest profiles
-├── .githooks/                  # Cached Rust git hooks (`pre-commit`, `commit-msg`)
-├── scripts/install_hooks.sh    # Configures `core.hooksPath` and warms hook binary cache
-├── migrations/                 # Plain SQLx migrations (constraints live here)
-├── tools/
-│   └── repo_hooks/             # Rust CLI & unit tests for cached hooks + auto-versioning
-├── src/
-│   ├── main.rs                 # Entrypoint, graceful shutdown, task supervision
-│   ├── lib.rs                  # Router builder (shared with integration tests)
-│   ├── config.rs               # Typed layered env config (process > .env > .env.development)
-│   ├── error.rs                # Unified AppError -> JSON envelope IntoResponse
-│   ├── telemetry.rs            # Colored dev / JSON prod logs, sysinfo metrics, /metrics, OTel OTLP
-│   ├── auth/                   # JWT issue/verify, Role enum, AuthUser extractor
-│   ├── eval/                   # POST /api/eval/actors (gated by ENABLE_EVAL_HOOKS)
-│   ├── orders/                 # State machine, idempotency, CRUD routes
-│   ├── payments/               # Raw-body HMAC webhook + dedupe
-│   ├── locations/              # Redis GEO/heartbeat pipeline + offline sweeper
-│   ├── dispatch/               # Streams worker, ZSET timeout sweeper, batching, surge
-│   ├── tracking/               # SSE handler, PSUBSCRIBE multiplexer, ETA calculator
-│   ├── support/                # Grounded Meta Muse Ember 1.1 agent + delay classifier
-│   ├── middleware/             # Redis Lua actor-keyed rate limiter
-│   └── bin/
-│       └── simulate.rs         # 100-rider / 300-order concurrency simulator
-└── tests/
-    └── integration/            # Testcontainers PG19 + Redis 8.6 test suite
-```
-
 ## 2. Rust & Clippy Discipline
 
 - Nightly Rust toolchain (pinned in `rust-toolchain.toml`), Edition **2024**. Zero `unsafe` code (`unsafe_code = "forbid"`).
@@ -95,6 +40,7 @@ Strict engineering standards for all code written in this repository. Follow eve
 ## 6. Non-Negotiable Contract Invariants
 
 Do not alter these shapes, paths, or defaults:
+
 1. `POST /api/eval/actors` body: `{"riders": n, "restaurants": n, "customers": n, "near": {"lat", "lng"}, "rider_capacity": 2}` → response: `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}`.
 2. `GET /api/riders/{id}/offers` → response: `{"offers": [{"offer_id", "order_id"}]}` (only `PENDING` and `expires_at > NOW()`).
 3. `POST /api/payments/webhook` body: `{"id", "type": "payment.succeeded", "data": {"order_id", "amount"}}`, header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`, default secret `whsec_aiopen_r2_test`.
@@ -128,6 +74,7 @@ Enforced automatically by `.githooks/commit-msg` (implemented in `tools/repo_hoo
 ## 9. Cached Git Hooks & Automatic Versioning
 
 Install once per clone:
+
 ```bash
 ./scripts/install_hooks.sh
 # or: just setup_hooks
@@ -165,10 +112,12 @@ Instead of per-developer manual `.env` setup or Node-style `cross-env`, Tomato L
 ## 12. Verification Gate
 
 Before declaring any task complete, run:
+
 ```bash
 just check
 ```
 Which executes:
+
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 3. `cargo nextest run` (or `cargo test --workspace`)
