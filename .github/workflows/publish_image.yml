@@ -75,7 +75,7 @@ jobs:
     timeout-minutes: 15
     environment:
       name: production
-      url: ${{ vars.DEPLOY_BASE_URL || 'https://tomato.148.113.55.249.sslip.io' }}
+      url: ${{ vars.DEPLOY_BASE_URL || 'https://tomatoapi.przknv.cc' }}
     steps:
       - name: Trigger Dokploy deployment
         env:
@@ -110,7 +110,7 @@ jobs:
 
       - name: Verify live /health endpoint
         env:
-          DEPLOY_BASE_URL: ${{ vars.DEPLOY_BASE_URL || 'https://tomato.148.113.55.249.sslip.io' }}
+          DEPLOY_BASE_URL: ${{ vars.DEPLOY_BASE_URL || 'https://tomatoapi.przknv.cc' }}
         run: |
           set -euo pipefail
           health_url="${DEPLOY_BASE_URL%/}/health"

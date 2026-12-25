@@ -141,7 +141,7 @@ just dev_stack
 Standalone helpers remain available if you want manual control: `just dev_up`, `just dev_down`, `just dev_logs`, and `just migrate`.
 
 Once running:
-- **Live Deployment:** `https://tomato.148.113.55.249.sslip.io` ([`/health`](https://tomato.148.113.55.249.sslip.io/health) · [`/docs`](https://tomato.148.113.55.249.sslip.io/docs) · [`/metrics`](https://tomato.148.113.55.249.sslip.io/metrics))
+- **Live Deployment:** `https://tomatoapi.przknv.cc` ([`/health`](https://tomatoapi.przknv.cc/health) · [`/docs`](https://tomatoapi.przknv.cc/docs) · [`/metrics`](https://tomatoapi.przknv.cc/metrics))
 - **Local Health:** `http://localhost:8080/health`
 - **Local Interactive OpenAPI Docs (Scalar):** `http://localhost:8080/docs`
 - **Local OpenAPI JSON Spec:** `http://localhost:8080/openapi.json`
