@@ -29,7 +29,7 @@ use crate::orders::state_machine::{OrderStatus, PaymentStatus};
 const DEFAULT_LLM_ENDPOINT: &str = "https://api.meta.ai/v1/chat/completions";
 
 /// Timeout for upstream LLM calls before falling back to deterministic rendering.
-const LLM_TIMEOUT: Duration = Duration::from_secs(6);
+const LLM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Deterministic operational delay classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -326,7 +326,7 @@ async fn try_llm_answer(
     ];
 
     let mut called_tools = std::collections::HashSet::new();
-    for _step in 0..3 {
+    for _step in 0..5 {
         let body = json!({
             "model": model,
             "messages": messages,
