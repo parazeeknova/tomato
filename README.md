@@ -13,7 +13,11 @@
 **Tomato Live** is a high-concurrency food-delivery order dispatch and live tracking backend written in **Rust** (Edition 2024, Axum 0.8). It targets **50,000+ orders/day** in a single city with strict ACID dispatch guarantees—zero double assignments, hard rider capacity enforcement, sub-second geospatial matching, multiplexed real-time SSE tracking with rolling ETAs, signed payment webhooks, runtime observability, a lightweight operations dashboard with browser-local AI support chat, and grounded AI support powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`).
 
 <p align="center">
-  <img src=".github/assets/tomato_bench_avg.svg" alt="Tomato Live Average Performance Snapshot — 4.58ms load_bench avg, 475 req/s, 82 MB VmRSS (mimalloc), 31% avg CPU, 7.19 MB Redis peak" width="640">
+  <img src=".github/assets/tomato_bench_avg.svg" alt="Tomato Live Average Performance Snapshot — 4.58ms load_bench avg, 475 req/s, 82 MB VmRSS (mimalloc), 31% avg CPU, 7.19 MB Redis peak" width="100%">
+</p>
+
+<p align="center">
+  <img src=".github/assets/tomato_table_tech_stack.svg" alt="Tomato Live Tech Stack — Rust 2024, Axum 0.8, PostgreSQL 19, Redis 8.6, Askama, htmx 2, Meta Muse Ember 1.1, Docker, Dokploy" width="100%">
 </p>
 
 ---
@@ -210,13 +214,9 @@ cargo run --release --bin load_bench -- --base-url https://tomatoapi.przknv.cc -
 
 ### Live Load-Test Results (`https://tomatoapi.przknv.cc`)
 
-| Suite | Profile | Volume | Errors / 5xx | Throughput | Client Latency (incl. internet RTT) |
-|---|---|---|---:|---:|---|
-| **`k6 v2.4.0`** | 40 ramping VUs (40s) | `3,145` reqs, `187` flows | `0` (`0.00%`) | `76.4 req/s` | `med=202.6 ms`, `p95=606.2 ms` |
-| **`simulate`** | 100 riders, 200 orders | `200` placed, `358` delivered* | `0` failures | — | dispatch `p50=2326 ms`, `p95=5241 ms` |
-| **`load_bench`** | 100 VUs, 20s, 5s ramp | `3,258` reqs | `0` (`0.0000%`) | `155.8 req/s` | `p50=305.3 ms`, `p95=396.6 ms`, `p99=652.6 ms` |
-
-<sub>Server-side avg latency inside the VPS (`/metrics`, zero network RTT): `/offers` `0.46 ms`, `/location` `0.65 ms`, `/surge` `0.48 ms`, `/orders` `2.31 ms`, `/webhook` `1.76 ms`, `/accept` `2.86 ms`, `/track` `1.81 ms`, `VmRSS` `38.8 MB` (`mimalloc`), CPU `6.28%`. *`simulate` also drained 158 prior `READY` orders from the preceding `k6` run.</sub>
+<p align="center">
+  <img src=".github/assets/tomato_table_live_load.svg" alt="Tomato Live Production Load-Test Results — k6, simulate, and load_bench against https://tomatoapi.przknv.cc with 0 errors" width="100%">
+</p>
 
 ---
 
@@ -225,50 +225,40 @@ cargo run --release --bin load_bench -- --base-url https://tomatoapi.przknv.cc -
 Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `simulate` `5.5M`, `load_bench` `5.4M`) against `postgres:19-alpine` and `redis:8.6-alpine` on a `4`-vCPU host across **20 waves × 500 orders** (`150` riders/wave, **`10,000` orders total**, **`255,750` HTTP requests**, `drop_rate=0.05`, `offer_timeout_ms=1500`) plus an isolated **100-VU `load_bench`** ramp run.
 
 <p align="center">
-  <img src=".github/assets/tomato_bench_runs.svg" alt="Tomato Live 10K Load Test — 10,000/10,000 Orders Delivered, 255.8k HTTP Requests, 0 5xx Errors" width="640">
+  <img src=".github/assets/tomato_bench_runs.svg" alt="Tomato Live 10K Load Test — 10,000/10,000 Orders Delivered, 255.8k HTTP Requests, 0 5xx Errors" width="100%">
 </p>
 
 <p align="center">
-  <img src=".github/assets/tomato_bench_latency.svg" alt="Tomato Live 10K Endpoint Latency — p50 and p90 Log-Scale Profile" width="640">
+  <img src=".github/assets/tomato_bench_latency.svg" alt="Tomato Live 10K Endpoint Latency — p50 and p90 Log-Scale Profile" width="100%">
 </p>
 
 <p align="center">
-  <img src=".github/assets/tomato_bench_resources.svg" alt="Tomato Live 10K CPU and Memory Utilization — Peak 76% of 1 Core, 82 MB RSS (mimalloc), 7.19 MB Redis Peak" width="640">
+  <img src=".github/assets/tomato_bench_resources.svg" alt="Tomato Live 10K CPU and Memory Utilization — Peak 76% of 1 Core, 82 MB RSS (mimalloc), 7.19 MB Redis Peak" width="100%">
 </p>
 
 <p align="center">
-  <img src=".github/assets/tomato_table_load_bench.svg" alt="Tomato Live load_bench 3D Summary — 100 VUs, 373 req/s, 4.58 ms avg, 11.34 ms p95, 0 errors" width="640">
+  <img src=".github/assets/tomato_table_load_bench.svg" alt="Tomato Live load_bench 3D Summary — 100 VUs, 373 req/s, 4.58 ms avg, 11.34 ms p95, 0 errors" width="100%">
 </p>
 
 <p align="center">
-  <img src=".github/assets/tomato_table_endpoints.svg" alt="Tomato Live 10K Endpoint Latency 3D Matrix — 255,750 requests, 0 HTTP 5xx" width="640">
+  <img src=".github/assets/tomato_table_endpoints.svg" alt="Tomato Live 10K Endpoint Latency 3D Matrix — 255,750 requests, 0 HTTP 5xx" width="100%">
 </p>
 
 <p align="center">
-  <img src=".github/assets/tomato_table_invariants.svg" alt="Tomato Live ACID Invariants and Resource Footprint 3D Matrix — 10,000/10,000 delivered, 0 violations, 81.7 MB peak VmRSS" width="640">
+  <img src=".github/assets/tomato_table_invariants.svg" alt="Tomato Live ACID Invariants and Resource Footprint 3D Matrix — 10,000/10,000 delivered, 0 violations, 81.7 MB peak VmRSS" width="100%">
 </p>
 
 ---
 
-## AI Usage Log
-
-### Runtime AI (Feature M7)
+## AI Support (Feature M7)
 - **Model:** **Meta Muse Ember 1.1** (`muse-ember-1.1`) via OpenAI-compatible `POST https://api.meta.ai/v1/chat/completions`.
 - **Grounding:** Enforces calling all 3 read-only tools (`get_order_state`, `get_live_tracking`, `get_dispatch_telemetry`) before emitting an answer. Output is paired with a deterministic ops `delay_reason` classifier and logged to `support_classifications`.
 - **Reliability:** Bounded by a `15s` per-call timeout and `20s` total budget (`src/support/mod.rs`); falls back to a deterministic renderer when `LLM_API_KEY` is unset or upstream times out, so statuses are never invented.
 - **Browser chat privacy:** The `/` dashboard chat calls `/api/support/ask` directly and persists conversation history solely in browser `localStorage`.
 
-### Development AI Usage
-- AI coding assistance (Antigravity / Gemini, CodeRabbit PR review) was used for scaffolding, iterative refactoring, writing property/integration tests, live load-test scripting (`k6`), security auditing, Dokploy deployment automation, and dashboard CSS/template polish.
-- All architecture invariants (PostgreSQL lock ordering, partial unique indexes, raw-bytes HMAC verification, Redis pipelining, SSE multiplexing), error handling (zero panics / zero `unsafe`), and final code were reviewed and verified via strict `clippy -D warnings`, `cargo-deny`, unit/property tests, Testcontainers integration tests, and live end-to-end load tests.
-
 ---
 
-## Branching, CI/CD & Documentation
-
-- **Workflow:** Develop on `dev` → PR to `main`.
-- **PR / `dev` CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** 5 parallel cached jobs (`static_checks`, `clippy`, `test_unit`, `test_integration`, `security`).
-- **Release & Auto-Deploy ([`.github/workflows/publish_image.yml`](.github/workflows/publish_image.yml)):** On push or PR merge to `main`, builds and pushes `ghcr.io/parazeeknova/tomato` (`v<VERSION>`, `sha-<commit>`, `latest`), triggers Dokploy deploy (`DOKPLOY_URL`, `DOKPLOY_API_KEY`, `DOKPLOY_APPLICATION_ID`), and verifies `GET /health`.
+## Documentation
 
 | Document | Purpose |
 |---|---|
