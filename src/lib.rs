@@ -17,10 +17,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::{StatusCode, header};
-use axum::middleware::from_fn;
-use axum::response::IntoResponse;
+use axum::extract::{Request, State};
+use axum::http::header::HeaderName;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use redis::aio::ConnectionManager;
 use serde::Serialize;
@@ -28,6 +29,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
@@ -40,6 +42,9 @@ use crate::telemetry::track_http_metrics;
 
 /// Timeout for individual dependency checks in `GET /health`.
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Timeout applied to non-SSE HTTP requests to prevent hung connections.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -208,6 +213,68 @@ async fn health(
     ))
 }
 
+/// Lightweight root metadata response so probes hitting `/` do not log 404 warnings.
+#[derive(Debug, Clone, Serialize)]
+struct RootInfo {
+    service: &'static str,
+    version: &'static str,
+    status: &'static str,
+    health: &'static str,
+    docs: &'static str,
+    metrics: &'static str,
+}
+
+async fn root_info() -> Json<RootInfo> {
+    Json(RootInfo {
+        service: "tomato-live",
+        version: env!("CARGO_PKG_VERSION"),
+        status: "ok",
+        health: "/health",
+        docs: "/docs",
+        metrics: "/metrics",
+    })
+}
+
+/// Applies baseline security response headers to every HTTP response.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+/// Enforces [`HTTP_REQUEST_TIMEOUT`] on standard API routes while allowing long-lived SSE
+/// `/track` streams to stay open.
+async fn request_timeout(req: Request, next: Next) -> Response {
+    if req.uri().path().ends_with("/track") {
+        return next.run(req).await;
+    }
+
+    tokio::time::timeout(HTTP_REQUEST_TIMEOUT, next.run(req))
+        .await
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(error::ErrorEnvelope {
+                    error: error::ErrorBody {
+                        code: "REQUEST_TIMEOUT".to_owned(),
+                        message: "Request timed out".to_owned(),
+                        details: serde_json::json!({}),
+                    },
+                }),
+            )
+                .into_response()
+        })
+}
+
 /// Exposes Prometheus-format runtime and HTTP metrics.
 async fn metrics_endpoint() -> impl IntoResponse {
     let body = telemetry::render_prometheus_metrics();
@@ -241,6 +308,7 @@ pub fn build_router(state: AppState) -> Router {
     let openapi_json = api.clone();
 
     router
+        .route("/", axum::routing::get(root_info))
         .route("/metrics", axum::routing::get(metrics_endpoint))
         .route(
             "/openapi.json",
@@ -251,6 +319,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .merge(Scalar::with_url("/docs", api))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(from_fn(request_timeout))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::rate_limit,
@@ -258,14 +327,20 @@ pub fn build_router(state: AppState) -> Router {
         .layer(from_fn(track_http_metrics))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                let path: String = req.uri().path().chars().take(128).collect();
                 tracing::info_span!(
                     "http_request",
                     method = %req.method(),
-                    path = %req.uri().path(),
+                    path = %path,
                     version = ?req.version(),
                 )
             }),
         )
+        .layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-signature"),
+        ]))
+        .layer(from_fn(security_headers))
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))

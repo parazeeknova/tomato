@@ -63,7 +63,7 @@ return {1, remaining, 0}
 pub fn is_exempt_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/eval/actors"
+        "/" | "/api/eval/actors"
             | "/api/payments/webhook"
             | "/health"
             | "/docs"
@@ -87,6 +87,30 @@ const fn is_trusted_proxy(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     }
+}
+
+/// Extracts the client IP behind a trusted proxy, preferring Cloudflare's `CF-Connecting-IP`
+/// (which Cloudflare overwrites on ingress) and falling back to the rightmost valid IP in
+/// `X-Forwarded-For` to resist leftmost-header spoofing.
+fn extract_forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<std::net::IpAddr> {
+    if let Some(cf_ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    {
+        return Some(cf_ip);
+    }
+
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.split(',')
+                .rev()
+                .map(str::trim)
+                .find_map(|part| part.parse::<std::net::IpAddr>().ok())
+        })
 }
 
 fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crate::auth::Claims>) {
@@ -119,14 +143,7 @@ fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crat
         || "anon".to_owned(),
         |ip| {
             let forwarded_ip = is_trusted_proxy(ip)
-                .then(|| {
-                    req.headers()
-                        .get("x-forwarded-for")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.split(',').next())
-                        .map(str::trim)
-                        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-                })
+                .then(|| extract_forwarded_client_ip(req.headers()))
                 .flatten();
             format!("ip:{}", forwarded_ip.unwrap_or(ip))
         },
@@ -233,6 +250,7 @@ mod tests {
     #[test]
     fn exempt_paths_and_buckets_match_spec() {
         for path in [
+            "/",
             "/api/eval/actors",
             "/api/payments/webhook",
             "/health",
@@ -253,6 +271,28 @@ mod tests {
         assert_eq!(
             classify_rate_bucket(&Method::GET, "/api/orders"),
             ("api", GENERAL_LIMIT_PER_MIN)
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_prefers_cf_connecting_ip_then_rightmost_xff() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.10, 198.51.100.77"),
+        );
+        assert_eq!(
+            extract_forwarded_client_ip(&headers),
+            "198.51.100.77".parse().ok()
+        );
+
+        headers.insert(
+            HeaderName::from_static("cf-connecting-ip"),
+            HeaderValue::from_static("192.0.2.55"),
+        );
+        assert_eq!(
+            extract_forwarded_client_ip(&headers),
+            "192.0.2.55".parse().ok()
         );
     }
 }

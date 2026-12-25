@@ -491,6 +491,8 @@ async fn collect_grounded_facts(
     })
 }
 
+const MAX_QUESTION_LEN: usize = 1_000;
+
 /// Answers an order support question using grounded DB/Redis tool outputs, deterministic delay
 /// classification, and Meta Muse Ember 1.1 with deterministic fallback.
 #[utoipa::path(
@@ -515,6 +517,12 @@ async fn ask_support(
         return Err(AppError::bad_request(
             "VALIDATION_ERROR",
             "question must be non-empty",
+        ));
+    }
+    if req.question.chars().count() > MAX_QUESTION_LEN {
+        return Err(AppError::bad_request(
+            "VALIDATION_ERROR",
+            format!("question must not exceed {MAX_QUESTION_LEN} characters"),
         ));
     }
 

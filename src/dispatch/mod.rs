@@ -140,6 +140,7 @@ async fn list_rider_offers(
     user: AuthUser,
     AppPath(rider_id): AppPath<Uuid>,
 ) -> Result<Json<RiderOffersResponse>, AppError> {
+    user.require_roles(&[crate::auth::Role::Rider, crate::auth::Role::Admin])?;
     user.require_self_or_admin(rider_id)?;
 
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
@@ -184,6 +185,7 @@ async fn accept_offer(
     user: AuthUser,
     AppPath((rider_id, offer_id)): AppPath<(Uuid, Uuid)>,
 ) -> Result<(StatusCode, Json<AcceptOfferResponse>), AppError> {
+    user.require_roles(&[crate::auth::Role::Rider, crate::auth::Role::Admin])?;
     user.require_self_or_admin(rider_id)?;
 
     let mut tx = state.db.begin().await?;

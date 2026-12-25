@@ -324,6 +324,13 @@ async fn handle_webhook(
         ));
     }
 
+    if event.id.len() > 256 || event.event_type.len() > 64 {
+        return Err(AppError::bad_request(
+            "VALIDATION_ERROR",
+            "Webhook event id or type exceeds maximum allowed length",
+        ));
+    }
+
     if !event.data.amount.is_finite() || event.data.amount < 0.0 {
         return Err(AppError::bad_request(
             "VALIDATION_ERROR",
