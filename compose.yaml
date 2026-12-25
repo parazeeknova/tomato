@@ -59,6 +59,10 @@ services:
       PORT: ${PORT:-8080}
     ports:
       - "${PORT:-8080}:8080"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 10s

@@ -20,7 +20,7 @@
 
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
-        isLinux = pkgs.stdenv.isLinux;
+        isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
         linuxBuildDeps = pkgs.lib.optionals isLinux [
           pkgs.clang
@@ -50,7 +50,8 @@
             pkgs.cargo-deny
             pkgs.cargo-audit
             pkgs.cargo-machete
-            pkgs.cargo-llvm-cov
+            # nixpkgs' cargo-llvm-cov 0.9.4 currently fails test issue520 in the sandbox.
+            (pkgs.cargo-llvm-cov.overrideAttrs (_: { doCheck = false; }))
             pkgs.cargo-chef
             pkgs.cargo-watch
             pkgs.cargo-zigbuild

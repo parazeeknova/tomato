@@ -74,9 +74,14 @@ impl fmt::Debug for AppState {
 ///
 /// Returns [`AppError`] if connecting to either store or running migrations fails.
 pub async fn connect_state(config: Arc<AppConfig>) -> Result<AppState, AppError> {
+    let max_conns = std::env::var("DATABASE_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(32);
     let db = PgPoolOptions::new()
-        .max_connections(32)
-        .acquire_timeout(Duration::from_secs(5))
+        .max_connections(max_conns)
+        .acquire_timeout(Duration::from_secs(15))
         .connect(&config.database_url)
         .await
         .map_err(|err| {

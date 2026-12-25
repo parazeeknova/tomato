@@ -2,6 +2,7 @@
   <style>
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
     .canvas { fill: #fff8f7; }
+    .card { fill: #fdf0f1; }
     .frame { fill: #2b1d1e; opacity: 0.16; }
     .grid { fill: #f0d7d9; }
     .axis { fill: #2b1d1e; }
@@ -15,9 +16,9 @@
     .track { fill: #f5e6e7; }
     .pill-ok { fill: #dff3e8; }
     .area-red { fill: #e63946; opacity: 0.18; }
-    .area-hi { fill: #ff7b86; opacity: 0.22; }
     @media (prefers-color-scheme: dark) {
       .canvas { fill: #161112; }
+      .card { fill: #201819; }
       .frame { fill: #e63946; opacity: 0.30; }
       .grid { fill: #352629; }
       .axis { fill: #8c6e72; }
@@ -30,8 +31,7 @@
       .tip { fill: #ffd6d9; }
       .track { fill: #2e2224; }
       .pill-ok { fill: #183024; }
-      .area-red { fill: #e63946; opacity: 0.24; }
-      .area-hi { fill: #ff7b86; opacity: 0.20; }
+      .area-red { fill: #e63946; opacity: 0.26; }
     }
   </style>
   <rect x="0" y="0" width="640" height="272" class="canvas"/>
@@ -216,7 +216,7 @@
   <rect x="182" y="34" width="3" height="3" fill="#e63946"/>
   <rect x="182" y="37" width="3" height="3" fill="#b51d2a"/>
   <rect x="182" y="40" width="3" height="3" fill="#b51d2a"/>
-  <text x="68" y="54" class="mono muted" font-size="10">log10 scale (ms) · 220,944 reqs · 10,000 orders</text>
+  <text x="68" y="54" class="mono muted" font-size="10">log10 scale (ms) · 255,750 reqs · 10,000 orders</text>
   <rect x="492" y="28" width="10" height="10" fill="#e63946"/>
   <text x="507" y="37" class="mono ink" font-size="10" font-weight="700">p50</text>
   <rect x="546" y="28" width="10" height="10" fill="#ff7b86"/>
@@ -232,50 +232,50 @@
   <text x="514" y="254" text-anchor="middle" class="mono muted" font-size="9">1s</text>
   <text x="192" y="99" text-anchor="end" class="mono ink" font-size="10">GET /riders/{id}/offers</text>
   <rect x="204" y="88" width="310" height="15" class="track"/>
-  <rect x="204" y="89" width="71" height="13" fill="#ff7b86"/>
-  <rect x="204" y="89" width="33" height="13" fill="#e63946"/>
-  <rect x="204" y="89" width="33" height="3" fill="#ff7b86"/>
-  <rect x="204" y="99" width="33" height="3" fill="#b51d2a"/>
-  <rect x="273" y="89" width="2" height="13" class="tip"/>
-  <text x="526" y="99" class="mono muted" font-size="9.5">2.1 / 4.8ms</text>
+  <rect x="204" y="89" width="83" height="13" fill="#ff7b86"/>
+  <rect x="204" y="89" width="35" height="13" fill="#e63946"/>
+  <rect x="204" y="89" width="35" height="3" fill="#ff7b86"/>
+  <rect x="204" y="99" width="35" height="3" fill="#b51d2a"/>
+  <rect x="285" y="89" width="2" height="13" class="tip"/>
+  <text x="526" y="99" class="mono muted" font-size="9.5">2.2 / 6.3ms</text>
   <text x="192" y="125" text-anchor="end" class="mono ink" font-size="10">POST /riders/{id}/location</text>
   <rect x="204" y="114" width="310" height="15" class="track"/>
-  <rect x="204" y="115" width="101" height="13" fill="#ff7b86"/>
-  <rect x="204" y="115" width="75" height="13" fill="#e63946"/>
-  <rect x="204" y="115" width="75" height="3" fill="#ff7b86"/>
-  <rect x="204" y="125" width="75" height="3" fill="#b51d2a"/>
-  <rect x="303" y="115" width="2" height="13" class="tip"/>
-  <text x="526" y="125" class="mono muted" font-size="9.5">5.3 / 9.6ms</text>
+  <rect x="204" y="115" width="122" height="13" fill="#ff7b86"/>
+  <rect x="204" y="115" width="71" height="13" fill="#e63946"/>
+  <rect x="204" y="115" width="71" height="3" fill="#ff7b86"/>
+  <rect x="204" y="125" width="71" height="3" fill="#b51d2a"/>
+  <rect x="324" y="115" width="2" height="13" class="tip"/>
+  <text x="526" y="125" class="mono muted" font-size="9.5">4.8 / 15ms</text>
   <text x="192" y="151" text-anchor="end" class="mono ink" font-size="10">POST /offers/{id}/accept</text>
   <rect x="204" y="140" width="310" height="15" class="track"/>
-  <rect x="204" y="141" width="144" height="13" fill="#ff7b86"/>
-  <rect x="204" y="141" width="126" height="13" fill="#e63946"/>
-  <rect x="204" y="141" width="126" height="3" fill="#ff7b86"/>
-  <rect x="204" y="151" width="126" height="3" fill="#b51d2a"/>
-  <rect x="346" y="141" width="2" height="13" class="tip"/>
-  <text x="526" y="151" class="mono muted" font-size="9.5">16.7 / 24.7ms</text>
+  <rect x="204" y="141" width="175" height="13" fill="#ff7b86"/>
+  <rect x="204" y="141" width="137" height="13" fill="#e63946"/>
+  <rect x="204" y="141" width="137" height="3" fill="#ff7b86"/>
+  <rect x="204" y="151" width="137" height="3" fill="#b51d2a"/>
+  <rect x="377" y="141" width="2" height="13" class="tip"/>
+  <text x="526" y="151" class="mono muted" font-size="9.5">21 / 49ms</text>
   <text x="192" y="177" text-anchor="end" class="mono ink" font-size="10">POST /orders/{id}/status</text>
   <rect x="204" y="166" width="310" height="15" class="track"/>
-  <rect x="204" y="167" width="304" height="13" fill="#ff7b86"/>
-  <rect x="204" y="167" width="132" height="13" fill="#e63946"/>
-  <rect x="204" y="167" width="132" height="3" fill="#ff7b86"/>
-  <rect x="204" y="177" width="132" height="3" fill="#b51d2a"/>
-  <rect x="506" y="167" width="2" height="13" class="tip"/>
-  <text x="526" y="177" class="mono muted" font-size="9.5">19.0 / 873ms</text>
+  <rect x="204" y="167" width="305" height="13" fill="#ff7b86"/>
+  <rect x="204" y="167" width="142" height="13" fill="#e63946"/>
+  <rect x="204" y="167" width="142" height="3" fill="#ff7b86"/>
+  <rect x="204" y="177" width="142" height="3" fill="#b51d2a"/>
+  <rect x="507" y="167" width="2" height="13" class="tip"/>
+  <text x="526" y="177" class="mono muted" font-size="9.5">24 / 892ms</text>
   <text x="192" y="203" text-anchor="end" class="mono ink" font-size="10">POST /orders</text>
   <rect x="204" y="192" width="310" height="15" class="track"/>
-  <rect x="204" y="193" width="293" height="13" fill="#ff7b86"/>
+  <rect x="204" y="193" width="303" height="13" fill="#ff7b86"/>
   <rect x="204" y="193" width="259" height="13" fill="#e63946"/>
   <rect x="204" y="193" width="259" height="3" fill="#ff7b86"/>
   <rect x="204" y="203" width="259" height="3" fill="#b51d2a"/>
-  <rect x="495" y="193" width="2" height="13" class="tip"/>
-  <text x="526" y="203" class="mono muted" font-size="9.5">322 / 689ms</text>
+  <rect x="505" y="193" width="2" height="13" class="tip"/>
+  <text x="526" y="203" class="mono muted" font-size="9.5">324 / 848ms</text>
   <text x="192" y="229" text-anchor="end" class="mono ink" font-size="10">POST /payments/webhook</text>
   <rect x="204" y="218" width="310" height="15" class="track"/>
-  <rect x="204" y="219" width="300" height="13" fill="#ff7b86"/>
-  <rect x="204" y="219" width="270" height="13" fill="#e63946"/>
-  <rect x="204" y="219" width="270" height="3" fill="#ff7b86"/>
-  <rect x="204" y="229" width="270" height="3" fill="#b51d2a"/>
-  <rect x="502" y="219" width="2" height="13" class="tip"/>
-  <text x="526" y="229" class="mono muted" font-size="9.5">410 / 792ms</text>
+  <rect x="204" y="219" width="310" height="13" fill="#ff7b86"/>
+  <rect x="204" y="219" width="276" height="13" fill="#e63946"/>
+  <rect x="204" y="219" width="276" height="3" fill="#ff7b86"/>
+  <rect x="204" y="229" width="276" height="3" fill="#b51d2a"/>
+  <rect x="512" y="219" width="2" height="13" class="tip"/>
+  <text x="526" y="229" class="mono muted" font-size="9.5">465 / 1607ms</text>
 </svg>
