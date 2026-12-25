@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/rust-nightly%20%7C%202024-b51d2a?style=flat-square&labelColor=2b1d1e)](../rust-toolchain.toml)
 [![Postgres](https://img.shields.io/badge/postgres-19-e63946?style=flat-square&labelColor=2b1d1e)](../compose.yaml)
 [![Redis](https://img.shields.io/badge/redis-8.6-c1121f?style=flat-square&labelColor=2b1d1e)](../compose.yaml)
-[![AI](https://img.shields.io/badge/ai-muse--ember--1.1-52b788?style=flat-square&labelColor=2b1d1e)](../docs/context.md)
+[![AI](https://img.shields.io/badge/ai-muse--ember--1.1-52b788?style=flat-square&labelColor=2b1d1e)](#api-overview)
 [![License: MIT](https://img.shields.io/badge/license-MIT-40916c?style=flat-square&labelColor=2b1d1e)](../LICENSE)
 
 **Tomato Live** is a high-concurrency food-delivery order dispatch and live tracking backend written in **Rust** (Edition 2024, Axum 0.8). It is engineered for **50,000+ orders/day** in a single city with strict ACID dispatch guarantees—zero double assignments, hard rider capacity enforcement, sub-second geospatial matching, multiplexed real-time SSE tracking with rolling ETAs, signed payment webhooks, runtime observability (colored dev logs, CPU/RAM metrics, Prometheus `/metrics`, OpenTelemetry OTLP), and grounded AI customer support powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`).
@@ -141,10 +141,11 @@ just dev_stack
 Standalone helpers remain available if you want manual control: `just dev_up`, `just dev_down`, `just dev_logs`, and `just migrate`.
 
 Once running:
-- **Health:** `http://localhost:8080/health`
-- **Interactive OpenAPI Docs (Scalar):** `http://localhost:8080/docs`
-- **OpenAPI JSON Spec:** `http://localhost:8080/openapi.json`
-- **Prometheus Metrics:** `http://localhost:8080/metrics`
+- **Live Deployment:** `https://tomato.148.113.55.249.sslip.io` ([`/health`](https://tomato.148.113.55.249.sslip.io/health) · [`/docs`](https://tomato.148.113.55.249.sslip.io/docs) · [`/metrics`](https://tomato.148.113.55.249.sslip.io/metrics))
+- **Local Health:** `http://localhost:8080/health`
+- **Local Interactive OpenAPI Docs (Scalar):** `http://localhost:8080/docs`
+- **Local OpenAPI JSON Spec:** `http://localhost:8080/openapi.json`
+- **Local Prometheus Metrics:** `http://localhost:8080/metrics`
 
 ---
 
@@ -200,7 +201,7 @@ just test_integration
 # Supply-chain check
 just deny
 
-# 100-rider / 300-order concurrency simulator
+# 100-rider / 300-order concurrency simulator (use --orders 200 for the 200-order smoke run)
 just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-secs 120
 
 # k6-style Rust HTTP ramp load benchmark (VUs, percentiles, SLA exit code)
@@ -256,7 +257,7 @@ Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `si
   3. `test_unit` — `cargo nextest run --workspace --profile unit`
   4. `test_integration` — Testcontainers (`postgres:19-alpine` + `redis:8.6-alpine`)
   5. `security` — `cargo-deny` advisories, licenses, bans, and sources
-- **Release Image ([`publish_image.yml`](./workflows/publish_image.yml)):** On merge to `main`, builds with `docker/build-push-action` + GHA Buildx cache and publishes to **`ghcr.io/parazeeknova/tomato`** tagged with `v<VERSION>`, `sha-<commit>`, and `latest`.
+- **Release Image & Auto-Deploy ([`publish_image.yml`](./workflows/publish_image.yml)):** On push or PR merge to `main`, builds with `docker/build-push-action` + GHA Buildx cache, publishes to **`ghcr.io/parazeeknova/tomato`** (`v<VERSION>`, `sha-<commit>`, `latest`), triggers a Dokploy deployment via `DOKPLOY_URL` / `DOKPLOY_API_KEY` / `DOKPLOY_APPLICATION_ID`, and verifies `GET /health` on the live URL.
 
 ---
 
@@ -265,7 +266,6 @@ Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `si
 | Document | Purpose |
 |---|---|
 | **[Architecture](../docs/architecture.md)** | Storage split, lock ordering, PG19 idempotency, Redis Streams dispatch, SSE multiplexing, ETA math, and bonus subsystems |
-| **[Master Specification](../docs/context.md)** | Full API contracts, database schema, milestone specs, and integration test matrix |
 | **[Engineering Rules (`AGENTS.md`)](../AGENTS.md)** | Strict Rust/Clippy rules, naming conventions, commit format, cached hooks, observability, and CI standards |
 | **[License](../LICENSE)** | MIT License |
 

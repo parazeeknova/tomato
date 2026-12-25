@@ -67,3 +67,61 @@ jobs:
           cache-to: type=gha,mode=max
           build-args: |
             SQLX_OFFLINE=false
+
+  deploy_dokploy:
+    name: Deploy to Dokploy
+    needs: build_and_push
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.DEPLOY_BASE_URL || 'https://tomato.148.113.55.249.sslip.io' }}
+    steps:
+      - name: Trigger Dokploy deployment
+        env:
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          DOKPLOY_APPLICATION_ID: ${{ secrets.DOKPLOY_APPLICATION_ID }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          : "${DOKPLOY_URL:?missing DOKPLOY_URL secret}"
+          : "${DOKPLOY_API_KEY:?missing DOKPLOY_API_KEY secret}"
+          : "${DOKPLOY_APPLICATION_ID:?missing DOKPLOY_APPLICATION_ID secret}"
+
+          short_sha="${COMMIT_SHA:0:12}"
+          payload="$(jq -n \
+            --arg app_id "$DOKPLOY_APPLICATION_ID" \
+            --arg title "Deploy ${short_sha}" \
+            --arg desc "Auto-deploy from GitHub Actions (${ACTOR})" \
+            '{applicationId: $app_id, title: $title, description: $desc}')"
+
+          resp="$(curl -sS -w '\n%{http_code}' \
+            -X POST \
+            -H "x-api-key: ${DOKPLOY_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "${DOKPLOY_URL%/}/api/application.deploy")"
+          code="$(printf '%s\n' "$resp" | tail -n1)"
+          body="$(printf '%s\n' "$resp" | sed '$d')"
+          echo "Dokploy deploy HTTP ${code}: ${body}"
+          test "$code" -ge 200 && test "$code" -lt 300
+
+      - name: Verify live /health endpoint
+        env:
+          DEPLOY_BASE_URL: ${{ vars.DEPLOY_BASE_URL || 'https://tomato.148.113.55.249.sslip.io' }}
+        run: |
+          set -euo pipefail
+          health_url="${DEPLOY_BASE_URL%/}/health"
+          echo "Waiting for ${health_url} ..."
+          for i in $(seq 1 60); do
+            body="$(curl -fsS --max-time 5 "$health_url" 2>/dev/null || true)"
+            if printf '%s' "$body" | grep -q '"status":"ok"'; then
+              echo "Healthy on attempt ${i}: ${body}"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Timed out waiting for ${health_url} to report healthy"
+          exit 1

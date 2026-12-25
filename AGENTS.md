@@ -4,7 +4,7 @@
 
 # AGENTS.md
 
-> **Docs:** [README](.github/README.md) · [Architecture](docs/architecture.md) · [Master Spec](docs/context.md) · **Engineering Rules**
+> **Docs:** [README](.github/README.md) · [Architecture](docs/architecture.md) · **Engineering Rules**
 
 Strict engineering standards for all code written in this repository. Follow every rule without exception.
 
