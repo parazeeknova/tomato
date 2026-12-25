@@ -16,7 +16,7 @@ use crate::orders::state_machine::{OrderStatus, PaymentStatus};
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
 /// Default offset added to restaurant coordinates when `dropoff` is omitted.
-const DEFAULT_DROPOFF_OFFSET_DEG: f64 = 0.005;
+pub(crate) const DEFAULT_DROPOFF_OFFSET_DEG: f64 = 0.005;
 
 /// Single line item inside an order payload.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

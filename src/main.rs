@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tomato::config::AppConfig;
 use tomato::telemetry::{init_telemetry, spawn_runtime_metrics_collector};
 use tomato::{build_router, connect_state};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -56,7 +60,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bind_addr = config.bind_addr();
     let app = build_router(state);
 
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let listener = TcpListener::bind(&bind_addr).await?.tap_io(|stream| {
+        if let Err(err) = stream.set_nodelay(true) {
+            tracing::debug!(error = %err, "failed to set TCP_NODELAY");
+        }
+    });
     tracing::info!(
         addr = %bind_addr,
         version = env!("CARGO_PKG_VERSION"),

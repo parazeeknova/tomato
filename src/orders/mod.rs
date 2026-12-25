@@ -308,12 +308,22 @@ async fn create_order(
     user.require_roles(&[Role::Customer, Role::Admin])?;
     let idempotency_key = extract_idempotency_key(&headers)?.to_owned();
     let total = compute_order_total(&req)?;
+    // Validate explicit dropoff coordinates before acquiring a DB connection.
+    let explicit_dropoff = if let Some(point) = req.dropoff {
+        Some(resolve_dropoff(
+            GeoPoint { lat: 0.0, lng: 0.0 },
+            Some(point),
+        )?)
+    } else {
+        None
+    };
     let request_hash = compute_request_hash(&req, total)?;
+    let items_json = serde_json::to_value(&req.items).map_err(AppError::internal)?;
 
     let mut tx = state.db.begin().await?;
 
-    // Serialize concurrent identical (actor_id, idempotency_key) calls before creating an order row
-    // so zero speculative/orphan orders are ever inserted.
+    // Serialize concurrent identical (actor_id, idempotency_key) calls in a separate statement so
+    // the subsequent SELECT takes a fresh READ COMMITTED snapshot after acquiring the lock.
     let lock_key = format!("{}:{idempotency_key}", user.id);
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(&lock_key)
@@ -336,29 +346,15 @@ async fn create_order(
         return check_idempotency_replay(&stored_hash, stored_status, stored_body, &request_hash);
     }
 
-    let restaurant: Option<(f64, f64)> =
-        sqlx::query_as("SELECT lat, lng FROM restaurants WHERE id = $1")
-            .bind(req.restaurant_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-    let Some((pickup_lat, pickup_lng)) = restaurant else {
-        return Err(AppError::not_found("Restaurant not found"));
-    };
-
-    let dropoff = resolve_dropoff(
-        GeoPoint {
-            lat: pickup_lat,
-            lng: pickup_lng,
-        },
-        req.dropoff,
-    )?;
-
-    let items_json = serde_json::to_value(&req.items).map_err(AppError::internal)?;
-    let row: OrderRow = sqlx::query_as(
+    // Fold restaurant existence check + pickup coord lookup directly into the INSERT.
+    let row: Option<OrderRow> = sqlx::query_as(
         "INSERT INTO orders (customer_id, restaurant_id, status, payment_status, total, items, \
          pickup_lat, pickup_lng, dropoff_lat, dropoff_lng) \
-         VALUES ($1, $2, 'PLACED', 'PENDING', $3, $4, $5, $6, $7, $8) \
+         SELECT $1, r.id, 'PLACED', 'PENDING', $3, $4, r.lat, r.lng, \
+                COALESCE($5::DOUBLE PRECISION, LEAST($7::DOUBLE PRECISION, GREATEST(-$7::DOUBLE PRECISION, r.lat + $8::DOUBLE PRECISION))), \
+                COALESCE($6::DOUBLE PRECISION, (r.lng + $8::DOUBLE PRECISION + 180.0) - 360.0 * FLOOR((r.lng + $8::DOUBLE PRECISION + 180.0) / 360.0) - 180.0) \
+         FROM restaurants r \
+         WHERE r.id = $2 \
          RETURNING id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
          pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
          placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at",
@@ -367,12 +363,16 @@ async fn create_order(
     .bind(req.restaurant_id)
     .bind(total)
     .bind(&items_json)
-    .bind(pickup_lat)
-    .bind(pickup_lng)
-    .bind(dropoff.lat)
-    .bind(dropoff.lng)
-    .fetch_one(&mut *tx)
+    .bind(explicit_dropoff.map(|p| p.lat))
+    .bind(explicit_dropoff.map(|p| p.lng))
+    .bind(crate::eval::REDIS_MAX_LAT)
+    .bind(models::DEFAULT_DROPOFF_OFFSET_DEG)
+    .fetch_optional(&mut *tx)
     .await?;
+
+    let Some(row) = row else {
+        return Err(AppError::not_found("Restaurant not found"));
+    };
 
     let order = row.into_response()?;
     let replay =

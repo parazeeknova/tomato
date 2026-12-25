@@ -221,35 +221,40 @@ async fn process_payment_succeeded(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     event: &PaymentWebhookEvent,
 ) -> Result<WebhookResponse, AppError> {
-    let Some(order_row) = OrderRow::fetch_for_update(&mut *tx, event.data.order_id).await? else {
-        return Err(AppError::not_found("Order not found for payment webhook"));
-    };
-
-    let should_accept = order_row.status == "PLACED";
-    let updated: OrderRow = sqlx::query_as(
-        "UPDATE orders SET \
-            payment_status = 'PAID', \
-            status = CASE WHEN status = 'PLACED' THEN 'ACCEPTED' ELSE status END, \
-            accepted_at = CASE WHEN status = 'PLACED' THEN COALESCE(accepted_at, NOW()) ELSE accepted_at END \
-         WHERE id = $1 \
-         RETURNING id, customer_id, restaurant_id, rider_id, status, payment_status, total, items, \
-         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, batched, \
-         placed_at, accepted_at, ready_at, assigned_at, picked_up_at, delivered_at, cancelled_at",
+    let event_meta = json!({ "event_id": event.id, "amount": event.data.amount });
+    let updated: Option<OrderRow> = sqlx::query_as(
+        "WITH locked AS ( \
+             SELECT id, status FROM orders WHERE id = $1 FOR UPDATE \
+         ), updated AS ( \
+             UPDATE orders o SET \
+                 payment_status = 'PAID', \
+                 status = CASE WHEN o.status = 'PLACED' THEN 'ACCEPTED' ELSE o.status END, \
+                 accepted_at = CASE WHEN o.status = 'PLACED' THEN COALESCE(o.accepted_at, NOW()) ELSE o.accepted_at END \
+             FROM locked l \
+             WHERE o.id = l.id \
+             RETURNING o.id, o.customer_id, o.restaurant_id, o.rider_id, o.status, o.payment_status, \
+                       o.total, o.items, o.pickup_lat, o.pickup_lng, o.dropoff_lat, o.dropoff_lng, \
+                       o.batched, o.placed_at, o.accepted_at, o.ready_at, o.assigned_at, \
+                       o.picked_up_at, o.delivered_at, o.cancelled_at, (l.status = 'PLACED') AS accepted_now \
+         ), ev AS ( \
+             INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata) \
+             SELECT id, 'PLACED', 'ACCEPTED', NULL, 'payment_webhook', $2 \
+             FROM updated WHERE accepted_now \
+         ) \
+         SELECT id, customer_id, restaurant_id, rider_id, status, payment_status, \
+                total, items, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, \
+                batched, placed_at, accepted_at, ready_at, assigned_at, \
+                picked_up_at, delivered_at, cancelled_at \
+         FROM updated",
     )
     .bind(event.data.order_id)
-    .fetch_one(&mut *tx)
+    .bind(&event_meta)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    if should_accept {
-        sqlx::query(
-            "INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata) \
-             VALUES ($1, 'PLACED', 'ACCEPTED', NULL, 'payment_webhook', $2)",
-        )
-        .bind(event.data.order_id)
-        .bind(json!({ "event_id": event.id, "amount": event.data.amount }))
-        .execute(&mut *tx)
-        .await?;
-    }
+    let Some(updated) = updated else {
+        return Err(AppError::not_found("Order not found for payment webhook"));
+    };
 
     tx.commit().await?;
 
@@ -286,6 +291,7 @@ async fn process_payment_succeeded(
         (status = 404, description = "Referenced order not found", body = crate::error::ErrorEnvelope)
     )
 )]
+#[allow(clippy::too_many_lines)]
 async fn handle_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -306,7 +312,9 @@ async fn handle_webhook(
         unix_now_i64(),
     )?;
 
-    let event: PaymentWebhookEvent = serde_json::from_slice(&body)
+    let raw_payload: Value = serde_json::from_slice(&body)
+        .map_err(|err| AppError::bad_request("INVALID_PAYLOAD", format!("Invalid JSON: {err}")))?;
+    let event: PaymentWebhookEvent = serde_json::from_value(raw_payload.clone())
         .map_err(|err| AppError::bad_request("INVALID_PAYLOAD", format!("Invalid JSON: {err}")))?;
 
     if event.id.trim().is_empty() || event.event_type.trim().is_empty() {
@@ -323,7 +331,6 @@ async fn handle_webhook(
         ));
     }
 
-    let raw_payload: Value = serde_json::from_slice(&body).map_err(AppError::internal)?;
     let mut tx = state.db.begin().await?;
 
     let inserted: Option<String> = sqlx::query_scalar(

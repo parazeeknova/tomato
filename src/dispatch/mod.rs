@@ -81,21 +81,33 @@ pub struct AcceptOfferResponse {
     pub status: String,
 }
 
+/// Fetches current city-wide surge state using any PostgreSQL executor (pool or transaction).
+///
+/// # Errors
+///
+/// Returns [`AppError`] on database failure.
+pub async fn compute_surge_snapshot_with<'e, E>(executor: E) -> Result<SurgeSnapshot, AppError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let (unassigned_ready, free_slots): (i64, i64) = sqlx::query_as(
+        "SELECT \
+            (SELECT COUNT(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL), \
+            (SELECT COALESCE(SUM(GREATEST(capacity - active_order_count, 0)), 0)::BIGINT FROM riders)",
+    )
+    .fetch_one(executor)
+    .await?;
+
+    Ok(SurgeSnapshot::from_counts(unassigned_ready, free_slots))
+}
+
 /// Fetches current city-wide surge state from PostgreSQL.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] on database failure.
 pub async fn compute_surge_snapshot(db: &PgPool) -> Result<SurgeSnapshot, AppError> {
-    let (unassigned_ready, free_slots): (i64, i64) = sqlx::query_as(
-        "SELECT \
-            (SELECT COUNT(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL), \
-            (SELECT COALESCE(SUM(GREATEST(capacity - active_order_count, 0)), 0)::BIGINT FROM riders)",
-    )
-    .fetch_one(db)
-    .await?;
-
-    Ok(SurgeSnapshot::from_counts(unassigned_ready, free_slots))
+    compute_surge_snapshot_with(db).await
 }
 
 /// Returns current surge telemetry (`GET /api/dispatch/surge`).
@@ -306,7 +318,7 @@ async fn accept_offer(
             let rider_loc = crate::locations::read_rider_meta(&state.redis, rider_id)
                 .await
                 .map_or(ex_pickup, |(loc, ..)| loc);
-            let surge = compute_surge_snapshot(&state.db).await?;
+            let surge = compute_surge_snapshot_with(&mut *tx).await?;
             let compatible = evaluate_batch_detour_for_phase_km(
                 rider_loc,
                 ex_pickup,
@@ -317,6 +329,22 @@ async fn accept_offer(
                 surge.batch_detour_limit_km,
             );
             if compatible.is_none() {
+                sqlx::query(
+                    "UPDATE riders SET active_order_count = GREATEST(active_order_count - 1, 0) \
+                     WHERE id = $1",
+                )
+                .bind(rider_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE dispatch_offers SET status = 'EXPIRED', responded_at = NOW() \
+                     WHERE id = $1",
+                )
+                .bind(offer_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                state.dispatch_wake.notify_one();
                 return Err(AppError::Conflict {
                     code: "BATCH_INCOMPATIBLE",
                     message: "Order cannot be batched with the rider's current active route"
@@ -495,9 +523,13 @@ async fn pick_best_candidate(
 
     let ids: Vec<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
     let eligible_rows: Vec<(Uuid, i32, i32)> = sqlx::query_as(
-        "SELECT id, capacity, active_order_count \
-         FROM riders \
-         WHERE id = ANY($1) AND active_order_count < capacity",
+        "SELECT r.id, r.capacity, r.active_order_count \
+         FROM riders r \
+         WHERE r.id = ANY($1) \
+           AND r.active_order_count + ( \
+               SELECT COUNT(*) FROM dispatch_offers d \
+               WHERE d.rider_id = r.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
+           ) < r.capacity",
     )
     .bind(&ids)
     .fetch_all(db)
@@ -854,6 +886,7 @@ pub async fn reconcile_unassigned_orders_with_cursor(
     rider_offline_ms: u64,
     cursor: &mut Option<(DateTime<Utc>, Uuid)>,
 ) -> Result<usize, AppError> {
+    let mut tx = db.begin().await?;
     let rows: Vec<(Uuid, DateTime<Utc>)> = if let Some((last_ready, last_id)) = *cursor {
         sqlx::query_as(
             "SELECT o.id, COALESCE(o.ready_at, o.placed_at) AS sort_at \
@@ -866,11 +899,12 @@ pub async fn reconcile_unassigned_orders_with_cursor(
                    WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
                ) \
              ORDER BY sort_at ASC, o.id ASC \
-             LIMIT 50",
+             LIMIT 50 \
+             FOR UPDATE OF o SKIP LOCKED",
         )
         .bind(last_ready)
         .bind(last_id)
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?
     } else {
         sqlx::query_as(
@@ -883,11 +917,13 @@ pub async fn reconcile_unassigned_orders_with_cursor(
                    WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
                ) \
              ORDER BY sort_at ASC, o.id ASC \
-             LIMIT 50",
+             LIMIT 50 \
+             FOR UPDATE OF o SKIP LOCKED",
         )
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?
     };
+    tx.commit().await?;
 
     *cursor = if rows.len() == 50 {
         rows.last().map(|(id, ts)| (*ts, *id))
@@ -948,7 +984,7 @@ async fn ensure_consumer_group(redis: &ConnectionManager) {
 }
 
 /// Spawns the Redis Streams dispatch worker (`XREADGROUP`) on a dedicated Redis connection so
-/// blocking reads never stall the shared `ConnectionManager`.
+/// blocking reads never stall the shared `ConnectionManager`, dispatching each batch concurrently.
 #[must_use]
 pub fn spawn_dispatch_worker(
     db: PgPool,
@@ -994,7 +1030,7 @@ pub fn spawn_dispatch_worker(
                 .arg(DISPATCH_GROUP)
                 .arg(&consumer)
                 .arg("COUNT")
-                .arg(16)
+                .arg(4)
                 .arg("BLOCK")
                 .arg(500)
                 .arg("STREAMS")
@@ -1020,32 +1056,47 @@ pub fn spawn_dispatch_worker(
                 },
             };
 
+            // Process up to 4 unique orders concurrently per stream batch to avoid self-contention.
+            let mut join_set = tokio::task::JoinSet::new();
+            let mut seen_orders = HashSet::new();
+            let mut entry_ids = Vec::new();
             for key in reply.keys {
                 for entry in key.ids {
+                    entry_ids.push(entry.id);
                     if let Some(raw_id) = entry
                         .map
                         .get("order_id")
                         .and_then(|v| redis::from_redis_value::<String>(v.clone()).ok())
                         && let Ok(order_id) = Uuid::parse_str(&raw_id)
-                        && let Err(err) = dispatch_order(
-                            &db,
-                            &redis,
-                            offer_timeout_ms,
-                            rider_offline_ms,
-                            order_id,
-                        )
-                        .await
+                        && seen_orders.insert(order_id)
                     {
-                        tracing::error!(order_id = %order_id, error = %err, "dispatch_order failed");
+                        let db_c = db.clone();
+                        let redis_c = redis.clone();
+                        join_set.spawn(async move {
+                            if let Err(err) = dispatch_order(
+                                &db_c,
+                                &redis_c,
+                                offer_timeout_ms,
+                                rider_offline_ms,
+                                order_id,
+                            )
+                            .await
+                            {
+                                tracing::error!(order_id = %order_id, error = %err, "dispatch_order failed");
+                            }
+                        });
                     }
-
-                    let _: Result<i64, redis::RedisError> = redis::cmd("XACK")
-                        .arg(DISPATCH_STREAM_KEY)
-                        .arg(DISPATCH_GROUP)
-                        .arg(&entry.id)
-                        .query_async(&mut ack_conn)
-                        .await;
                 }
+            }
+            while join_set.join_next().await.is_some() {}
+
+            if !entry_ids.is_empty() {
+                let mut xack = redis::cmd("XACK");
+                xack.arg(DISPATCH_STREAM_KEY).arg(DISPATCH_GROUP);
+                for eid in &entry_ids {
+                    xack.arg(eid);
+                }
+                let _: Result<i64, redis::RedisError> = xack.query_async(&mut ack_conn).await;
             }
         }
     })

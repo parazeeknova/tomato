@@ -3,7 +3,7 @@ resolver = "3"
 members = [".", "tools/repo_hooks"]
 
 [workspace.package]
-version = "0.2.9"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.103"
 license = "MIT"
@@ -86,9 +86,10 @@ tracing-subscriber = { version = "0.3.24", features = [
     "time",
 ] }
 
-# HTTP client, concurrency helpers & CLI
+# Global allocator & HTTP client, concurrency helpers & CLI
 clap = { version = "4.6.10", features = ["derive", "env"] }
 dashmap = "6.2.1"
+mimalloc = "3.7.3"
 rand = "0.10.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 
@@ -167,6 +168,10 @@ path = "src/main.rs"
 name = "simulate"
 path = "src/bin/simulate.rs"
 
+[[bin]]
+name = "load_bench"
+path = "src/bin/load_bench.rs"
+
 [features]
 default = []
 otel = [
@@ -187,6 +192,7 @@ hmac.workspace = true
 jsonwebtoken.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+mimalloc.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }

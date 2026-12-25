@@ -12,6 +12,18 @@
 
 **Tomato Live** is a high-concurrency food-delivery order dispatch and live tracking backend written in **Rust** (Edition 2024, Axum 0.8). It is engineered for **50,000+ orders/day** in a single city with strict ACID dispatch guarantees—zero double assignments, hard rider capacity enforcement, sub-second geospatial matching, multiplexed real-time SSE tracking with rolling ETAs, signed payment webhooks, runtime observability (colored dev logs, CPU/RAM metrics, Prometheus `/metrics`, OpenTelemetry OTLP), and grounded AI customer support powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`).
 
+```mermaid
+xychart-beta
+    title "Evaluation Coverage Breakdown (100 Core + 30 Bonus = 130 pts)"
+    x-axis ["API & Auth", "State/Idemp", "Locations", "Dispatch", "Tracking", "Payments", "AI Support", "Engineering", "Bonus"]
+    y-axis "Points" 0 --> 32
+    bar [10, 15, 10, 20, 15, 10, 10, 10, 30]
+```
+
+<p align="center">
+  <img src="./assets/tomato_bench_avg.svg" alt="Tomato Live Average Performance Snapshot — 4.58ms load_bench avg, 475 req/s, 82 MB VmRSS (mimalloc), 31% avg CPU, 7.19 MB Redis peak" width="640">
+</p>
+
 ---
 
 ## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> How It Works
@@ -158,16 +170,19 @@ just deny
 
 # 100-rider / 300-order concurrency simulator
 just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-secs 120
+
+# k6-style Rust HTTP ramp load benchmark (VUs, percentiles, SLA exit code)
+cargo run --release --bin load_bench -- --base-url http://localhost:8080 --vus 100 --duration-secs 20 --ramp-secs 5 --p95-ms 250 --max-error-rate 0.01
 ```
 
 ---
 
 ## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Benchmarks
 
-Measured on `--release` binaries (`tomato_server` `9.6M`, `simulate` `5.5M`) against `postgres:19-alpine` and `redis:8.6-alpine` across **20 waves × 500 orders** (`150` riders/wave, **`10,000` orders total**, **`220,944` HTTP requests**, `drop_rate=0.05`, `offer_timeout_ms=1500`, `4`-vCPU host).
+Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `simulate` `5.5M`, `load_bench` `5.4M`) against `postgres:19-alpine` and `redis:8.6-alpine` on a `4`-vCPU host across **20 waves × 500 orders** (`150` riders/wave, **`10,000` orders total**, **`255,750` HTTP requests**, `drop_rate=0.05`, `offer_timeout_ms=1500`) plus an isolated **100-VU `load_bench`** ramp run.
 
 <p align="center">
-  <img src="./assets/tomato_bench_runs.svg" alt="Tomato Live 10K Load Test — 10,000/10,000 Orders Delivered, 220.9k HTTP Requests, Zero 5xx/Errors" width="640">
+  <img src="./assets/tomato_bench_runs.svg" alt="Tomato Live 10K Load Test — 10,000/10,000 Orders Delivered, 255.8k HTTP Requests, 0 5xx Errors" width="640">
 </p>
 
 <p align="center">
@@ -175,35 +190,41 @@ Measured on `--release` binaries (`tomato_server` `9.6M`, `simulate` `5.5M`) aga
 </p>
 
 <p align="center">
-  <img src="./assets/tomato_bench_resources.svg" alt="Tomato Live 10K CPU and Memory Utilization — Peak 87% of 1 Core, 825 MB RSS Plateau, 5.79 MB Redis Peak" width="640">
+  <img src="./assets/tomato_bench_resources.svg" alt="Tomato Live 10K CPU and Memory Utilization — Peak 76% of 1 Core, 82 MB RSS (mimalloc), 7.19 MB Redis Peak" width="640">
 </p>
+
+### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> `load_bench` (k6-Style Rust Ramp Test)
+
+| VUs | Duration | Total / OK / 429 / Err | Throughput | Min | Avg | `p50` | `p90` | `p95` | `p99` | Max | SLA |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `100` | `20.25s` | `7,557` / `7,170` / `387` / **`0`** | **`373 req/s`** | `0.48 ms` | **`4.58 ms`** | `2.36 ms` | `8.64 ms` | **`11.34 ms`** | `31.90 ms` | `300.32 ms` | **PASS** |
 
 ### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 10K Endpoint Latency Matrix (Bucket-Interpolated)
 
 | Endpoint | `n` | Avg (ms) | `p50` (ms) | `p90` (ms) | `p99` (ms) | Status |
 |---|---:|---:|---:|---:|---:|---|
-| `GET /api/riders/{id}/offers` | `150,751` | `21.31` | `2.07` | `4.82` | `477.58` | `200` |
-| `POST /api/riders/{id}/location` | `10,000` | `5.67` | `5.28` | `9.57` | `22.58` | `200` |
-| `POST /api/riders/{id}/offers/{offer_id}/accept` | `10,032` | `16.57` | `16.71` | `24.67` | `49.82` | `200` / `409` *(28 late)* |
-| `POST /api/orders/{id}/status` | `30,000` | `276.66` | `18.99` | `873.22` | `3,129.68` | `200` |
-| `POST /api/orders` *(500-way burst)* | `10,000` | `341.48` | `321.87` | `688.63` | `1,789.10` | `201` |
-| `POST /api/payments/webhook` *(500-way burst)* | `10,000` | `467.35` | `410.26` | `791.81` | `1,557.14` | `200` |
-| `GET /api/dispatch/surge` | `20` | `2.96` | `2.50` | `6.67` | `9.67` | `200` |
-| `POST /api/support/ask` | `20` | `16.99` | `12.73` | `23.64` | `220.00` | `200` |
-| `GET /api/orders/{id}/track` (SSE init) | `100` | `273.17` | `216.95` | `454.55` | `2,125.00` | `200` |
+| `GET /api/riders/{id}/offers` | `180,493` | `28.40` | `2.17` | `6.29` | `517.93` | `200` |
+| `POST /api/riders/{id}/location` | `14,993` | `5.98` | `4.84` | `15.19` | `24.37` | `200` |
+| `POST /api/riders/{id}/offers/{offer_id}/accept` | `10,103` | `38.56` | `21.27` | `48.99` | `229.26` | `200` / `409` *(103)* |
+| `POST /api/orders/{id}/status` | `30,000` | `376.12` | `23.79` | `892.46` | `5,000.00` | `200` |
+| `POST /api/orders` *(500-way burst)* | `10,000` | `382.13` | `324.22` | `848.36` | `2,177.42` | `201` |
+| `POST /api/payments/webhook` *(500-way burst)* | `10,000` | `771.89` | `464.89` | `1,607.17` | `5,000.00` | `200` |
+| `GET /api/dispatch/surge` | `20` | `4.11` | `3.57` | `9.00` | `22.00` | `200` |
+| `POST /api/support/ask` | `20` | `19.75` | `17.50` | `50.00` | `95.00` | `200` |
+| `GET /api/orders/{id}/track` (SSE init) | `100` | `311.96` | `229.31` | `485.29` | `2,200.00` | `200` |
 
 ### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> ACID Invariants & Resource Footprint (`10,000` Orders)
 
 | Check | Result | Resource / Runtime | Value |
 |---|---|---|---:|
-| `orders_total` / `delivered` | **`10,000` / `10,000`** | Total Wall / Avg Rate | `476.2s` / `464 req/s` |
-| `double_accepted_offers` | **`0`** | CPU (`avg` / `peak`, 1 core = 100%) | **`37.9%` / `87.2%`** |
-| `double_pending_offers` | **`0`** | `VmRSS` (`idle` → `peak` → `end`) | `9.6` → `825.2` → `822.1 MB` |
-| `capacity_violations` | **`0`** | Redis `used` / `peak` (`4` clients, `1` `PSUBSCRIBE`) | **`4.48 MB` / `5.79 MB`** |
-| `active_order_count_sum == assigned_incomplete` | **`0 == 0`** | Open FDs (`idle` → `peak` → `end`) | `17` → `1,050` → **`45`** |
-| `expired_offers` re-dispatched / `support_classifications` | `5,193` / `20` | `/metrics` size / `ERROR` / `WARN` / `SIGTERM` | `24.6 KB` / **`0`** / **`0`** / **`0`** |
+| `orders_total` / `delivered` | **`10,000` / `10,000`** | Total Wall / Avg Rate | `538.2s` / **`475 req/s`** |
+| `double_accepted_offers` | **`0`** | CPU (`avg` / `peak`, 1 core = 100%) | **`30.7%` / `75.6%`** |
+| `double_pending_offers` | **`0`** | `VmRSS` (`idle` → `peak` → `end`) | `21.7` → **`81.7`** → **`79.8 MB`** *(was 825 MB glibc)* |
+| `capacity_violations` | **`0`** | Redis `used` / `peak` (`4` clients, `1` `PSUBSCRIBE`) | `6.70 MB` / **`7.19 MB`** |
+| `active_order_count_sum == assigned_incomplete` | **`0 == 0`** | Open FDs (`idle` → `peak` → `end`) | `17` → **`817`** → **`45`** |
+| `expired_offers` re-dispatched / `support_classifications` | `7,501` / `20` | `/metrics` size / `ERROR` / `SIGTERM` | `22.6 KB` / **`0`** / **`0`** |
 
-<sub>HTTP status totals across `220,944` requests: `210,727` `200`, `10,000` `201`, `28` `409` (legitimate expired-offer rejections), `189` `429` (`0.08%` rate-limit hits during wave 18), and **`0` `5xx`**. Fixed Prometheus buckets keep each histogram series at a constant size; `/metrics` grows with the number of distinct `method`/`path`/`status` label sets. `VmRSS` plateaus flat after warm-up (glibc arena high-watermark, no leak).</sub>
+<sub>HTTP status totals across `255,750` requests: `245,579` `200`, `10,000` `201`, `103` `409` (legitimate expired/incompatible-offer rejections), `68` `429` (`0.027%` rate-limit hits), and **`0` `5xx`**. Fixed Prometheus buckets keep each histogram series at a constant size; `/metrics` grows with the number of distinct `method`/`path`/`status` label sets. Swapping the global allocator to `mimalloc` cut peak `VmRSS` by **90.1%** (`825.2 MB` → `81.7 MB`).</sub>
 
 ---
 
