@@ -259,6 +259,10 @@ async fn accept_offer(
         });
     }
 
+    // Capture surge before incrementing active_order_count so this acceptance cannot
+    // self-activate the higher surge detour limit via its own provisional capacity use.
+    let surge = compute_surge_snapshot_with(&mut *tx).await?;
+
     // Lock order step 3: riders (atomic capacity check + increment).
     let active_count: Option<i32> = sqlx::query_scalar(
         "UPDATE riders \
@@ -318,7 +322,6 @@ async fn accept_offer(
             let rider_loc = crate::locations::read_rider_meta(&state.redis, rider_id)
                 .await
                 .map_or(ex_pickup, |(loc, ..)| loc);
-            let surge = compute_surge_snapshot_with(&mut *tx).await?;
             let compatible = evaluate_batch_detour_for_phase_km(
                 rider_loc,
                 ex_pickup,
@@ -886,7 +889,6 @@ pub async fn reconcile_unassigned_orders_with_cursor(
     rider_offline_ms: u64,
     cursor: &mut Option<(DateTime<Utc>, Uuid)>,
 ) -> Result<usize, AppError> {
-    let mut tx = db.begin().await?;
     let rows: Vec<(Uuid, DateTime<Utc>)> = if let Some((last_ready, last_id)) = *cursor {
         sqlx::query_as(
             "SELECT o.id, COALESCE(o.ready_at, o.placed_at) AS sort_at \
@@ -899,12 +901,11 @@ pub async fn reconcile_unassigned_orders_with_cursor(
                    WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
                ) \
              ORDER BY sort_at ASC, o.id ASC \
-             LIMIT 50 \
-             FOR UPDATE OF o SKIP LOCKED",
+             LIMIT 50",
         )
         .bind(last_ready)
         .bind(last_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(db)
         .await?
     } else {
         sqlx::query_as(
@@ -917,13 +918,11 @@ pub async fn reconcile_unassigned_orders_with_cursor(
                    WHERE d.order_id = o.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
                ) \
              ORDER BY sort_at ASC, o.id ASC \
-             LIMIT 50 \
-             FOR UPDATE OF o SKIP LOCKED",
+             LIMIT 50",
         )
-        .fetch_all(&mut *tx)
+        .fetch_all(db)
         .await?
     };
-    tx.commit().await?;
 
     *cursor = if rows.len() == 50 {
         rows.last().map(|(id, ts)| (*ts, *id))

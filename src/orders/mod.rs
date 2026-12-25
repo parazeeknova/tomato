@@ -308,15 +308,6 @@ async fn create_order(
     user.require_roles(&[Role::Customer, Role::Admin])?;
     let idempotency_key = extract_idempotency_key(&headers)?.to_owned();
     let total = compute_order_total(&req)?;
-    // Validate explicit dropoff coordinates before acquiring a DB connection.
-    let explicit_dropoff = if let Some(point) = req.dropoff {
-        Some(resolve_dropoff(
-            GeoPoint { lat: 0.0, lng: 0.0 },
-            Some(point),
-        )?)
-    } else {
-        None
-    };
     let request_hash = compute_request_hash(&req, total)?;
     let items_json = serde_json::to_value(&req.items).map_err(AppError::internal)?;
 
@@ -345,6 +336,17 @@ async fn create_order(
         tx.commit().await?;
         return check_idempotency_replay(&stored_hash, stored_status, stored_body, &request_hash);
     }
+
+    // Validate explicit dropoff coordinates only for new orders so conflicting idempotency
+    // replays preserve the documented 409 IDEMPOTENCY_CONFLICT response.
+    let explicit_dropoff = if let Some(point) = req.dropoff {
+        Some(resolve_dropoff(
+            GeoPoint { lat: 0.0, lng: 0.0 },
+            Some(point),
+        )?)
+    } else {
+        None
+    };
 
     // Fold restaurant existence check + pickup coord lookup directly into the INSERT.
     let row: Option<OrderRow> = sqlx::query_as(

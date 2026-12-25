@@ -39,7 +39,7 @@ struct Args {
     #[arg(long, default_value = DEFAULT_PAYMENT_WEBHOOK_SECRET)]
     webhook_secret: String,
     /// Include full order creation + signed payment webhook writes in VU mix.
-    #[arg(long, default_value_t = true)]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     write_orders: bool,
     /// SLA threshold: maximum allowed overall `p95` latency in milliseconds.
     #[arg(long, default_value_t = 250.0)]
@@ -84,6 +84,7 @@ struct BenchSummary {
     rate_limited_reqs: u64,
     rps: f64,
     error_rate: f64,
+    failure_rate: f64,
     min_ms: f64,
     avg_ms: f64,
     p50_ms: f64,
@@ -204,24 +205,33 @@ async fn run_vu_iteration(
                 }))
                 .send()
                 .await;
-            let create_elapsed = t0.elapsed();
             let Ok(resp) = create else {
-                record_sample(stats, create_elapsed, None).await;
+                record_sample(stats, t0.elapsed(), None).await;
                 return;
             };
             let st = resp.status();
-            record_sample(stats, create_elapsed, Some(st)).await;
             if !st.is_success() {
+                record_sample(stats, t0.elapsed(), Some(st)).await;
                 return;
             }
-            if let Ok(body) = resp.json::<serde_json::Value>().await
-                && let Some(oid) = body.get("id").and_then(serde_json::Value::as_str)
-                && let Ok(bytes) = serde_json::to_vec(&json!({
-                    "id": format!("k6_evt_{}", Uuid::new_v4()),
-                    "type": "payment.succeeded",
-                    "data": { "order_id": oid, "amount": 10.0 }
-                }))
-            {
+            let Ok(body) = resp.json::<serde_json::Value>().await else {
+                record_sample(stats, t0.elapsed(), None).await;
+                return;
+            };
+            let Some(oid) = body
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                record_sample(stats, t0.elapsed(), None).await;
+                return;
+            };
+            record_sample(stats, t0.elapsed(), Some(st)).await;
+            if let Ok(bytes) = serde_json::to_vec(&json!({
+                "id": format!("k6_evt_{}", Uuid::new_v4()),
+                "type": "payment.succeeded",
+                "data": { "order_id": oid, "amount": 10.0 }
+            })) {
                 let ts = unix_now_secs();
                 if let Ok(sig) = compute_hmac_hex(webhook_secret, ts, &bytes) {
                     let tw = Instant::now();
@@ -251,7 +261,10 @@ async fn run_vu_iteration(
 #[tokio::main]
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::fmt().with_target(false).init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .init();
     let args = Args::parse();
     let base_url = args.base_url.trim_end_matches('/').to_owned();
     let vus = args.vus.max(1);
@@ -346,8 +359,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         1.0
     };
+    let failure_rate = if total_reqs > 0 {
+        error_reqs.saturating_add(rate_limited_reqs) as f64 / total_reqs as f64
+    } else {
+        1.0
+    };
     let rps = total_reqs as f64 / elapsed_secs;
-    let passed_sla = total_reqs > 0 && p95_ms <= args.p95_ms && error_rate <= args.max_error_rate;
+    let passed_sla = total_reqs > 0 && p95_ms <= args.p95_ms && failure_rate <= args.max_error_rate;
 
     let summary = BenchSummary {
         vus,
@@ -358,6 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         rate_limited_reqs,
         rps,
         error_rate,
+        failure_rate,
         min_ms,
         avg_ms,
         p50_ms,
@@ -369,7 +388,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     if args.json {
-        tracing::info!("{}", serde_json::to_string(&summary)?);
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", serde_json::to_string(&summary)?)?;
+        out.flush()?;
     } else {
         tracing::info!(
             vus,
@@ -379,7 +401,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             error_reqs,
             rate_limited_reqs,
             rps = format_args!("{rps:.1}"),
-            error_rate = format_args!("{:.4}", error_rate),
+            error_rate = format_args!("{error_rate:.4}"),
+            failure_rate = format_args!("{failure_rate:.4}"),
             min_ms = format_args!("{min_ms:.2}"),
             avg_ms = format_args!("{avg_ms:.2}"),
             p50_ms = format_args!("{p50_ms:.2}"),
@@ -394,7 +417,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if !passed_sla {
         return Err(format!(
-            "SLA threshold failed: p95_ms={p95_ms:.2} (limit {:.2}), error_rate={error_rate:.4} (limit {:.4})",
+            "SLA threshold failed: p95_ms={p95_ms:.2} (limit {:.2}), failure_rate={failure_rate:.4} (errors={error_reqs}, rate_limited={rate_limited_reqs}, limit {:.4})",
             args.p95_ms, args.max_error_rate
         )
         .into());
