@@ -12,14 +12,6 @@
 
 **Tomato Live** is a high-concurrency food-delivery order dispatch and live tracking backend written in **Rust** (Edition 2024, Axum 0.8). It is engineered for **50,000+ orders/day** in a single city with strict ACID dispatch guarantees—zero double assignments, hard rider capacity enforcement, sub-second geospatial matching, multiplexed real-time SSE tracking with rolling ETAs, signed payment webhooks, runtime observability (colored dev logs, CPU/RAM metrics, Prometheus `/metrics`, OpenTelemetry OTLP), and grounded AI customer support powered by **Meta Muse Ember 1.1** (`muse-ember-1.1`).
 
-```mermaid
-xychart-beta
-    title "Evaluation Coverage Breakdown (100 Core + 30 Bonus = 130 pts)"
-    x-axis ["API & Auth", "State/Idemp", "Locations", "Dispatch", "Tracking", "Payments", "AI Support", "Engineering", "Bonus"]
-    y-axis "Points" 0 --> 32
-    bar [10, 15, 10, 20, 15, 10, 10, 10, 30]
-```
-
 <p align="center">
   <img src="./assets/tomato_bench_avg.svg" alt="Tomato Live Average Performance Snapshot — 4.58ms load_bench avg, 475 req/s, 82 MB VmRSS (mimalloc), 31% avg CPU, 7.19 MB Redis peak" width="640">
 </p>
@@ -29,27 +21,67 @@ xychart-beta
 ## <img src="./assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> How It Works
 
 ```mermaid
-flowchart LR
-    Client["Customers / Restaurants / Riders"] -->|HTTP / SSE| API["tomato_server (Axum 0.8)"]
-    Webhook["Payment Provider (HMAC)"] -->|POST /api/payments/webhook| API
-
-    API -->|ACID locks & idempotency| PG["PostgreSQL 19"]
-    API -->|GEO / Heartbeat / Streams / Rate Limit| Redis["Redis 8.6"]
-    API -->|Tool-grounded Q&A| AI["Meta Muse Ember 1.1"]
-
-    subgraph Workers["Supervised Tokio Workers"]
-        Dispatch["Dispatch Consumer (XREADGROUP)"]
-        Timeouts["Timeout Sweeper (500ms)"]
-        Offline["Offline Sweeper (5s)"]
-        Reconciler["Reconciler (5s)"]
-        PubSub["Single PSUBSCRIBE Multiplexer"]
-        Metrics["Runtime Metrics (sysinfo)"]
+flowchart TB
+    subgraph Actors["Actors & External Events"]
+        direction LR
+        Cust["Customers (HTTP / SSE)"]
+        Rest["Restaurants (HTTP)"]
+        Rider["Riders (GPS 5s / Offers)"]
+        Pay["Payment Provider (HMAC-SHA256)"]
     end
 
-    API --- Workers
-    Workers --> PG
-    Workers --> Redis
-    API -->|/metrics & OTLP| Obs["Prometheus / OTel Collector"]
+    subgraph Edge["tomato_server — Axum 0.8 · mimalloc · TCP_NODELAY"]
+        direction TB
+        MW["Middleware: Request-ID · Trace · Metrics · Rate Limiter (Redis Lua)"]
+        Auth["Single-Pass JWT Auth + RBAC"]
+        Routes["Orders · Dispatch · Locations · Tracking SSE · Support · /docs (Scalar)"]
+        Hook["Webhook Verifier (Raw Bytes + 300s Replay Guard)"]
+        Hub["TrackingHub (DashMap + broadcast fan-out)"]
+        MW --> Auth --> Routes
+        MW --> Hook
+        Routes --> Hub
+    end
+
+    subgraph Workers["Supervised Tokio Background Workers"]
+        direction LR
+        WDisp["Dispatch Worker (XREADGROUP COUNT 4 + Batch Dedup)"]
+        WTime["Timeout Sweeper (500ms)"]
+        WOff["Offline Sweeper (5s / 60s TTL)"]
+        WRec["Reconciler (5s / SKIP LOCKED)"]
+        WPub["Single PSUBSCRIBE (order:track:*)"]
+        WMet["Metrics Sampler (sysinfo 5s)"]
+    end
+
+    subgraph Data["Data Stores & AI"]
+        direction LR
+        PG["PostgreSQL 19 (Lock: offers → orders → riders · Partial Unique Indexes · CTEs)"]
+        RD["Redis 8.6 (GEO + Heartbeat Pipeline · Streams · ZSET · Rate Limit · PubSub)"]
+        AI["Meta Muse Ember 1.1 (Tool-Calling + Deterministic Delay Classifier)"]
+    end
+
+    Obs["Prometheus /metrics + OTel OTLP"]
+
+    Cust --> MW
+    Rest --> MW
+    Rider --> MW
+    Pay -->|"POST /api/payments/webhook"| MW
+
+    Routes -->|"Idempotent Writes & ACID Tx"| PG
+    Hook -->|"Atomic Dedupe + CTE Update"| PG
+    Routes -->|"GEO Pipeline / Offer Queries"| RD
+    Routes -->|"Read-Only Tools"| AI
+
+    Routes -.->|"XADD dispatch:stream"| WDisp
+    WDisp -->|"CREATE PENDING Offer"| PG
+    WDisp -->|"ZADD Timeout"| RD
+    WTime -->|"Expire + Re-enqueue"| PG
+    WTime --> RD
+    WOff -->|"Evict Stale Riders"| RD
+    WRec -->|"Reconcile READY Orders"| PG
+    WPub -->|"order:track:*"| Hub
+    WPub --- RD
+    WMet --> Obs
+    MW --> Obs
 ```
 
 ---
@@ -195,34 +227,21 @@ Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `si
 
 ### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> `load_bench` (k6-Style Rust Ramp Test)
 
-| VUs | Duration | Total / OK / 429 / Err | Throughput | Min | Avg | `p50` | `p90` | `p95` | `p99` | Max | SLA |
-|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `100` | `20.25s` | `7,557` / `7,170` / `387` / **`0`** | **`373 req/s`** | `0.48 ms` | **`4.58 ms`** | `2.36 ms` | `8.64 ms` | **`11.34 ms`** | `31.90 ms` | `300.32 ms` | **PASS** |
+<p align="center">
+  <img src="./assets/tomato_table_load_bench.svg" alt="Tomato Live load_bench 3D Summary — 100 VUs, 373 req/s, 4.58 ms avg, 11.34 ms p95, 0 errors" width="640">
+</p>
 
 ### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 10K Endpoint Latency Matrix (Bucket-Interpolated)
 
-| Endpoint | `n` | Avg (ms) | `p50` (ms) | `p90` (ms) | `p99` (ms) | Status |
-|---|---:|---:|---:|---:|---:|---|
-| `GET /api/riders/{id}/offers` | `180,493` | `28.40` | `2.17` | `6.29` | `517.93` | `200` |
-| `POST /api/riders/{id}/location` | `14,993` | `5.98` | `4.84` | `15.19` | `24.37` | `200` |
-| `POST /api/riders/{id}/offers/{offer_id}/accept` | `10,103` | `38.56` | `21.27` | `48.99` | `229.26` | `200` / `409` *(103)* |
-| `POST /api/orders/{id}/status` | `30,000` | `376.12` | `23.79` | `892.46` | `5,000.00` | `200` |
-| `POST /api/orders` *(500-way burst)* | `10,000` | `382.13` | `324.22` | `848.36` | `2,177.42` | `201` |
-| `POST /api/payments/webhook` *(500-way burst)* | `10,000` | `771.89` | `464.89` | `1,607.17` | `5,000.00` | `200` |
-| `GET /api/dispatch/surge` | `20` | `4.11` | `3.57` | `9.00` | `22.00` | `200` |
-| `POST /api/support/ask` | `20` | `19.75` | `17.50` | `50.00` | `95.00` | `200` |
-| `GET /api/orders/{id}/track` (SSE init) | `100` | `311.96` | `229.31` | `485.29` | `2,200.00` | `200` |
+<p align="center">
+  <img src="./assets/tomato_table_endpoints.svg" alt="Tomato Live 10K Endpoint Latency 3D Matrix — 255,750 requests, 0 HTTP 5xx" width="640">
+</p>
 
 ### <img src="./assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> ACID Invariants & Resource Footprint (`10,000` Orders)
 
-| Check | Result | Resource / Runtime | Value |
-|---|---|---|---:|
-| `orders_total` / `delivered` | **`10,000` / `10,000`** | Total Wall / Avg Rate | `538.2s` / **`475 req/s`** |
-| `double_accepted_offers` | **`0`** | CPU (`avg` / `peak`, 1 core = 100%) | **`30.7%` / `75.6%`** |
-| `double_pending_offers` | **`0`** | `VmRSS` (`idle` → `peak` → `end`) | `21.7` → **`81.7`** → **`79.8 MB`** *(was 825 MB glibc)* |
-| `capacity_violations` | **`0`** | Redis `used` / `peak` (`4` clients, `1` `PSUBSCRIBE`) | `6.70 MB` / **`7.19 MB`** |
-| `active_order_count_sum == assigned_incomplete` | **`0 == 0`** | Open FDs (`idle` → `peak` → `end`) | `17` → **`817`** → **`45`** |
-| `expired_offers` re-dispatched / `support_classifications` | `7,501` / `20` | `/metrics` size / `ERROR` / `SIGTERM` | `22.6 KB` / **`0`** / **`0`** |
+<p align="center">
+  <img src="./assets/tomato_table_invariants.svg" alt="Tomato Live ACID Invariants and Resource Footprint 3D Matrix — 10,000/10,000 delivered, 0 violations, 81.7 MB peak VmRSS" width="640">
+</p>
 
 <sub>HTTP status totals across `255,750` requests: `245,579` `200`, `10,000` `201`, `103` `409` (legitimate expired/incompatible-offer rejections), `68` `429` (`0.027%` rate-limit hits), and **`0` `5xx`**. Fixed Prometheus buckets keep each histogram series at a constant size; `/metrics` grows with the number of distinct `method`/`path`/`status` label sets. Swapping the global allocator to `mimalloc` cut peak `VmRSS` by **90.1%** (`825.2 MB` → `81.7 MB`).</sub>
 
