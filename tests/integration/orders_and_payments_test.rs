@@ -144,6 +144,34 @@ async fn test_idempotent_order_creation_race() {
     conflict_resp.assert_status(StatusCode::CONFLICT);
     assert_error_envelope(&conflict_resp.json(), "IDEMPOTENCY_CONFLICT");
 
+    // Reusing the key with invalid dropoff coordinates still returns 409 IDEMPOTENCY_CONFLICT.
+    let invalid_replay_resp = server
+        .post("/api/orders")
+        .add_header(AUTHORIZATION, auth_hdr(cust1_tok))
+        .add_header(IDEM_KEY, HeaderValue::from_static("race-key-001"))
+        .json(&json!({
+            "restaurant_id": rest_id,
+            "items": [{ "name": "Biryani", "price": 15.0, "qty": 2 }],
+            "dropoff": { "lat": 90.0, "lng": 0.0 }
+        }))
+        .await;
+    invalid_replay_resp.assert_status(StatusCode::CONFLICT);
+    assert_error_envelope(&invalid_replay_resp.json(), "IDEMPOTENCY_CONFLICT");
+
+    // A fresh idempotency key with invalid dropoff coordinates still returns 400 VALIDATION_ERROR.
+    let invalid_new_resp = server
+        .post("/api/orders")
+        .add_header(AUTHORIZATION, auth_hdr(cust1_tok))
+        .add_header(IDEM_KEY, HeaderValue::from_static("invalid-dropoff-key"))
+        .json(&json!({
+            "restaurant_id": rest_id,
+            "items": [{ "name": "Biryani", "price": 15.0, "qty": 2 }],
+            "dropoff": { "lat": 90.0, "lng": 0.0 }
+        }))
+        .await;
+    invalid_new_resp.assert_status(StatusCode::BAD_REQUEST);
+    assert_error_envelope(&invalid_new_resp.json(), "VALIDATION_ERROR");
+
     // Different actor reusing same Idempotency-Key gets an independent order.
     let other_order = create_order(&server, cust2_tok, rest_id, "race-key-001").await;
     assert_ne!(other_order["id"], first_id);

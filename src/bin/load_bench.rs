@@ -119,6 +119,29 @@ fn summarize_latencies_ms(mut samples_us: Vec<u64>) -> (f64, f64, f64, f64, f64,
     (min_ms, avg_ms, pct(50), pct(90), pct(95), pct(99), max_ms)
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn evaluate_sla(
+    total_reqs: u64,
+    error_reqs: u64,
+    rate_limited_reqs: u64,
+    p95_ms: f64,
+    p95_limit_ms: f64,
+    max_error_rate: f64,
+) -> (f64, f64, bool) {
+    let error_rate = if total_reqs > 0 {
+        error_reqs as f64 / total_reqs as f64
+    } else {
+        1.0
+    };
+    let failure_rate = if total_reqs > 0 {
+        error_reqs.saturating_add(rate_limited_reqs) as f64 / total_reqs as f64
+    } else {
+        1.0
+    };
+    let passed_sla = total_reqs > 0 && p95_ms <= p95_limit_ms && failure_rate <= max_error_rate;
+    (error_rate, failure_rate, passed_sla)
+}
+
 fn unix_now_secs() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -354,18 +377,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let rate_limited_reqs = stats.rate_limited.load(Ordering::Relaxed);
     let samples = std::mem::take(&mut *stats.samples_us.lock().await);
     let (min_ms, avg_ms, p50_ms, p90_ms, p95_ms, p99_ms, max_ms) = summarize_latencies_ms(samples);
-    let error_rate = if total_reqs > 0 {
-        error_reqs as f64 / total_reqs as f64
-    } else {
-        1.0
-    };
-    let failure_rate = if total_reqs > 0 {
-        error_reqs.saturating_add(rate_limited_reqs) as f64 / total_reqs as f64
-    } else {
-        1.0
-    };
+    let (error_rate, failure_rate, passed_sla) = evaluate_sla(
+        total_reqs,
+        error_reqs,
+        rate_limited_reqs,
+        p95_ms,
+        args.p95_ms,
+        args.max_error_rate,
+    );
     let rps = total_reqs as f64 / elapsed_secs;
-    let passed_sla = total_reqs > 0 && p95_ms <= args.p95_ms && failure_rate <= args.max_error_rate;
 
     let summary = BenchSummary {
         vus,
@@ -427,7 +447,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    fn spawn_mock_server(
+        order_status: &'static str,
+        order_body: &'static str,
+    ) -> Result<(String, Arc<AtomicU64>), std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let order_hits = Arc::new(AtomicU64::new(0));
+        let hits = Arc::clone(&order_hits);
+        let seed_body = format!(
+            r#"{{"riders":[{{"id":"{}","token":"t"}}],"restaurants":[{{"id":"{}","token":"t"}}],"customers":[{{"id":"{}","token":"t"}}]}}"#,
+            Uuid::nil(),
+            Uuid::nil(),
+            Uuid::nil()
+        );
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("POST /api/eval/actors") {
+                    ("200 OK", seed_body.as_str())
+                } else if first_line.starts_with("POST /api/orders") {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    (order_status, order_body)
+                } else {
+                    ("200 OK", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        Ok((format!("http://{addr}"), order_hits))
+    }
 
     #[test]
     fn summarize_latencies_computes_expected_percentiles() {
@@ -448,5 +513,60 @@ mod tests {
             summarize_latencies_ms(Vec::new()),
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         );
+    }
+
+    #[test]
+    fn write_orders_flag_accepts_explicit_false_and_defaults_true() -> TestResult {
+        let default_args = Args::try_parse_from(["load_bench"])?;
+        assert!(default_args.write_orders);
+
+        let disabled_args = Args::try_parse_from(["load_bench", "--write-orders=false"])?;
+        assert!(!disabled_args.write_orders);
+
+        let enabled_args = Args::try_parse_from(["load_bench", "--write-orders=true"])?;
+        assert!(enabled_args.write_orders);
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_sla_fails_when_throttled_requests_exceed_threshold() {
+        let (err_rate, fail_rate, passed) = evaluate_sla(7_557, 0, 387, 11.34, 250.0, 0.01);
+        assert!((err_rate - 0.0).abs() < f64::EPSILON);
+        assert!(fail_rate > 0.05);
+        assert!(!passed);
+
+        let (_, ok_fail_rate, ok_passed) = evaluate_sla(1_000, 0, 5, 10.0, 250.0, 0.01);
+        assert!((ok_fail_rate - 0.005).abs() < f64::EPSILON);
+        assert!(ok_passed);
+    }
+
+    #[tokio::test]
+    async fn order_create_invalid_or_missing_id_counts_as_single_error() -> TestResult {
+        let client = reqwest::Client::new();
+        let actor = SeededActor {
+            id: Uuid::nil(),
+            token: "t".to_owned(),
+        };
+
+        for bad_body in ["{truncated", r#"{"status":"PLACED"}"#, r#"{"id":"   "}"#] {
+            let (base_url, _) = spawn_mock_server("201 Created", bad_body)?;
+            let stats = BenchStats::default();
+            run_vu_iteration(
+                &client,
+                &base_url,
+                DEFAULT_PAYMENT_WEBHOOK_SECRET,
+                &actor,
+                &actor,
+                &actor,
+                true,
+                9, // write path
+                &stats,
+            )
+            .await;
+            assert_eq!(stats.total.load(Ordering::Relaxed), 1, "body={bad_body}");
+            assert_eq!(stats.ok.load(Ordering::Relaxed), 0, "body={bad_body}");
+            assert_eq!(stats.errors.load(Ordering::Relaxed), 1, "body={bad_body}");
+        }
+        Ok(())
     }
 }

@@ -93,3 +93,67 @@ async fn health_returns_503_when_postgres_pool_is_closed() {
     assert!(body["error"]["message"].is_string());
     assert!(body["error"]["details"].is_object());
 }
+
+#[test]
+fn load_bench_cli_json_stdout_and_write_orders_false() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let order_hits = Arc::new(AtomicU64::new(0));
+    let hits = Arc::clone(&order_hits);
+    let seed_body = r#"{"riders":[{"id":"00000000-0000-0000-0000-000000000000","token":"t"}],"restaurants":[{"id":"00000000-0000-0000-0000-000000000000","token":"t"}],"customers":[{"id":"00000000-0000-0000-0000-000000000000","token":"t"}]}"#;
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let body = if first_line.starts_with("POST /api/eval/actors") {
+                seed_body
+            } else {
+                if first_line.starts_with("POST /api/orders") {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+                "{}"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_load_bench"))
+        .args([
+            "--base-url",
+            &format!("http://{addr}"),
+            "--vus",
+            "2",
+            "--duration-secs",
+            "3",
+            "--ramp-secs",
+            "0",
+            "--write-orders=false",
+            "--json",
+        ])
+        .output()
+        .expect("run load_bench");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("valid raw JSON on stdout");
+    assert_eq!(parsed["passed_sla"], true);
+    assert!(parsed.get("failure_rate").is_some());
+    assert_eq!(order_hits.load(Ordering::Relaxed), 0);
+}

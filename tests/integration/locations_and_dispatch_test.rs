@@ -524,3 +524,186 @@ async fn test_batching_surge_and_location_pubsub() {
         .await;
     spoof.assert_status(StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn test_accept_offer_reads_surge_before_capacity_increment() {
+    let ctx = TestContext::start().await;
+    let server = TestServer::new(ctx.router());
+    let actors = seed_actors(&server, 1, 1, 2, 2).await;
+
+    let cust_tok = actors["customers"][0]["token"].as_str().expect("cust");
+    let rest_id =
+        Uuid::parse_str(actors["restaurants"][0]["id"].as_str().expect("rest")).expect("rest uuid");
+    let rest_tok = actors["restaurants"][0]["token"]
+        .as_str()
+        .expect("rest tok");
+    let rider_a = Uuid::parse_str(actors["riders"][0]["id"].as_str().expect("rA")).expect("uuid");
+    let rider_a_tok = actors["riders"][0]["token"].as_str().expect("rA tok");
+    let rider_b = Uuid::parse_str(actors["riders"][1]["id"].as_str().expect("rB")).expect("uuid");
+
+    // Rider B has capacity=1 (1 free slot). Rider A has capacity=2 and holds 1 active order (1 free
+    // slot). Total free slots before accept = 2. Two unassigned READY orders -> ratio 2/2 = 1.0
+    // (NOT surge). If surge were read after Rider A's speculative increment, ratio would be 2/1 =
+    // 2.0 (surge).
+    sqlx::query("UPDATE riders SET capacity = 1 WHERE id = $1")
+        .bind(rider_b)
+        .execute(&ctx.db)
+        .await
+        .expect("cap rider B");
+
+    let (rest_lat, rest_lng): (f64, f64) =
+        sqlx::query_as("SELECT lat, lng FROM restaurants WHERE id = $1")
+            .bind(rest_id)
+            .fetch_one(&ctx.db)
+            .await
+            .expect("rest coords");
+
+    // Place Rider A right at the restaurant so pickup detour is purely from the new dropoff.
+    server
+        .post(&format!("/api/riders/{rider_a}/location"))
+        .add_header(AUTHORIZATION, auth_hdr(rider_a_tok))
+        .json(&json!({ "lat": rest_lat, "lng": rest_lng, "speed_kmh": 25.0 }))
+        .await
+        .assert_status(StatusCode::OK);
+
+    // Existing active order on Rider A with dropoff at the restaurant (baseline route = 0 km).
+    let active_oid = create_ready_order(
+        &server,
+        &ctx.config.payment_webhook_secret,
+        cust_tok,
+        &rest_id.to_string(),
+        rest_tok,
+        json!({ "lat": rest_lat, "lng": rest_lng }),
+    )
+    .await;
+    sqlx::query("UPDATE orders SET rider_id = $1, assigned_at = NOW() WHERE id = $2")
+        .bind(rider_a)
+        .bind(active_oid)
+        .execute(&ctx.db)
+        .await
+        .expect("assign active order");
+    sqlx::query("UPDATE riders SET active_order_count = 1 WHERE id = $1")
+        .bind(rider_a)
+        .execute(&ctx.db)
+        .await
+        .expect("set active_order_count");
+
+    // Two unassigned READY orders: target dropoff at ~3.00 km (rejected under 2.5 km normal,
+    // allowed under 3.5 km surge).
+    let target_oid = create_ready_order(
+        &server,
+        &ctx.config.payment_webhook_secret,
+        cust_tok,
+        &rest_id.to_string(),
+        rest_tok,
+        json!({ "lat": rest_lat + 0.027, "lng": rest_lng }),
+    )
+    .await;
+    let _other_oid = create_ready_order(
+        &server,
+        &ctx.config.payment_webhook_secret,
+        cust_tok,
+        &rest_id.to_string(),
+        rest_tok,
+        json!({ "lat": rest_lat + 0.005, "lng": rest_lng }),
+    )
+    .await;
+
+    let offer_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO dispatch_offers (order_id, rider_id, status, expires_at) \
+         VALUES ($1, $2, 'PENDING', NOW() + interval '30 seconds') RETURNING id",
+    )
+    .bind(target_oid)
+    .bind(rider_a)
+    .fetch_one(&ctx.db)
+    .await
+    .expect("insert offer");
+
+    let accept = server
+        .post(&format!("/api/riders/{rider_a}/offers/{offer_id}/accept"))
+        .add_header(AUTHORIZATION, auth_hdr(rider_a_tok))
+        .await;
+    accept.assert_status(StatusCode::CONFLICT);
+    assert_eq!(
+        accept.json::<Value>()["error"]["code"],
+        "BATCH_INCOMPATIBLE"
+    );
+}
+
+#[tokio::test]
+async fn test_reconcile_does_not_skip_locked_order_past_cursor() {
+    let ctx = TestContext::start().await;
+    let server = TestServer::new(ctx.router());
+    let actors = seed_actors(&server, 1, 1, 1, 20).await;
+
+    let cust_id = Uuid::parse_str(actors["customers"][0]["id"].as_str().expect("c")).expect("uuid");
+    let rest_id =
+        Uuid::parse_str(actors["restaurants"][0]["id"].as_str().expect("r")).expect("uuid");
+    let (rest_lat, rest_lng): (f64, f64) =
+        sqlx::query_as("SELECT lat, lng FROM restaurants WHERE id = $1")
+            .bind(rest_id)
+            .fetch_one(&ctx.db)
+            .await
+            .expect("rest coords");
+
+    // Seed 51 READY unassigned orders so page 1 is full (LIMIT 50) and the cursor advances.
+    let mut oldest_order_id = Uuid::nil();
+    for i in 0..51_i64 {
+        let oid: Uuid = sqlx::query_scalar(
+            "INSERT INTO orders (customer_id, restaurant_id, status, payment_status, total, items, \
+             pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, placed_at, accepted_at, ready_at) \
+             VALUES ($1, $2, 'READY', 'PAID', 10.0, '[]'::jsonb, $3, $4, $3, $4, \
+                     NOW() - ($5 * interval '1 second'), NOW() - ($5 * interval '1 second'), \
+                     NOW() - ($5 * interval '1 second')) \
+             RETURNING id",
+        )
+        .bind(cust_id)
+        .bind(rest_id)
+        .bind(rest_lat)
+        .bind(rest_lng)
+        .bind(100 - i)
+        .fetch_one(&ctx.db)
+        .await
+        .expect("insert ready order");
+        if i == 0 {
+            oldest_order_id = oid;
+        }
+    }
+
+    // Hold a non-key row lock on the oldest order (as a payment webhook updating non-key columns
+    // does). With FOR UPDATE SKIP LOCKED this order would be skipped past the cursor; without it,
+    // it is dispatched immediately on page 1.
+    let mut lock_tx = ctx.db.begin().await.expect("begin lock tx");
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM orders WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(oldest_order_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("lock oldest order");
+
+    let mut cursor = None;
+    let dispatched = tomato::dispatch::reconcile_unassigned_orders_with_cursor(
+        &ctx.db,
+        &ctx.redis,
+        30_000,
+        60_000,
+        &mut cursor,
+    )
+    .await
+    .expect("reconcile");
+    assert!(dispatched >= 1);
+    assert!(
+        cursor.is_some(),
+        "cursor should advance across full 50-row page"
+    );
+
+    let pending_for_oldest: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING'",
+    )
+    .bind(oldest_order_id)
+    .fetch_one(&ctx.db)
+    .await
+    .expect("count offers for oldest");
+    assert_eq!(pending_for_oldest, 1);
+
+    lock_tx.rollback().await.expect("rollback lock tx");
+}
