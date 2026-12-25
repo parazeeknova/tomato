@@ -10,7 +10,7 @@ Tomato Live is a **modular monolith** packaged as a single Rust binary (`tomato_
 
 ---
 
-## 1. System Diagram
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 1. System Diagram
 
 ```mermaid
 flowchart TB
@@ -78,9 +78,9 @@ flowchart TB
 
 ---
 
-## 2. Data Model
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 2. Data Model
 
-### PostgreSQL 19 Schema (`migrations/0001_init.sql`)
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> PostgreSQL 19 Schema (`migrations/0001_init.sql`)
 
 ```mermaid
 erDiagram
@@ -185,7 +185,7 @@ erDiagram
 - `chk_rider_capacity`: `CHECK (active_order_count >= 0 AND active_order_count <= capacity)`
 - `idx_orders_ready_unassigned`: partial index supporting the 5s reconciler
 
-### Redis 8.6 Key Schema
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Redis 8.6 Key Schema
 
 | Key / Channel | Type | Purpose |
 |---|---|---|
@@ -200,7 +200,7 @@ erDiagram
 
 ---
 
-## 3. Order State Machine
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 3. Order State Machine
 
 ```mermaid
 stateDiagram-v2
@@ -220,16 +220,16 @@ Illegal jumps, unauthenticated calls, wrong roles, and accepting before `payment
 
 ---
 
-## 4. Concurrency & Race Handling
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 4. Concurrency & Race Handling
 
-### Strict Lock Ordering (`dispatch_offers → orders → riders`)
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Strict Lock Ordering (`dispatch_offers → orders → riders`)
 Every transaction touching multiple core tables acquires `FOR UPDATE` row locks in the exact same order to prevent deadlocks and double assignments:
 1. Lock `dispatch_offers` row and verify `status = 'PENDING' AND expires_at > NOW()` on the **DB clock**.
 2. Lock `orders` row and verify `status = 'READY' AND rider_id IS NULL`.
 3. Conditionally increment `riders.active_order_count` with `WHERE active_order_count < capacity` (`409 RIDER_AT_CAPACITY` if 0 rows).
 4. Mark offer `ACCEPTED`, assign `orders.rider_id`, log to `order_events`, and commit.
 
-### Late Accept vs. 30-Second Timeout Sweeper
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Late Accept vs. 30-Second Timeout Sweeper
 
 ```mermaid
 sequenceDiagram
@@ -257,12 +257,12 @@ sequenceDiagram
     end
 ```
 
-### Cancellation-Safe Post-Commit Effects
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Cancellation-Safe Post-Commit Effects
 After `tx.commit()` in `accept_offer`, `update_order_status`, and `process_payment_succeeded`, Redis updates and Pub/Sub tracking publication run inside a `tokio::spawn` task that is awaited on the normal path—if the 30s HTTP timeout or a client disconnect drops the request future, the spawned task detaches and finishes cleanly.
 
 ---
 
-## 5. Rider Locations & Scaling
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 5. Rider Locations & Scaling
 
 - **Write path:** single pipelined Redis round-trip (`GEOADD` + `ZADD` + `HSET`), **zero PostgreSQL writes**.
 - **Two-layer 60s offline detection:** read-time `ZSCORE riders:heartbeat` filter inside dispatch + 5s background sweeper evicting stale members from both `riders:geo` and `riders:heartbeat`.
@@ -270,7 +270,7 @@ After `tx.commit()` in `accept_offer`, `update_order_status`, and `process_payme
 
 ---
 
-## 6. Live Tracking (SSE) & Rolling ETA
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 6. Live Tracking (SSE) & Rolling ETA
 
 - **Single shared Redis connection:** one Tokio task runs `PSUBSCRIBE order:track:*` and fans messages into `DashMap<Uuid, broadcast::Sender<String>>`. Hundreds of concurrent SSE streams consume 1 Redis connection total.
 - **Phase-aware ETA:** `d_road = 1.35 × haversine(a, b)` divided by clamped EMA rider speed (`[12, 40]` km/h, default `22`):
@@ -281,7 +281,7 @@ After `tx.commit()` in `accept_offer`, `update_order_status`, and `process_payme
 
 ---
 
-## 7. Payment Webhook Security
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 7. Payment Webhook Security
 
 1. Raw `axum::body::Bytes` extracted **before** JSON parsing.
 2. Parses `X-Signature: t=<unix_sec>,v1=<hex>` strictly.
@@ -292,7 +292,7 @@ After `tx.commit()` in `accept_offer`, `update_order_status`, and `process_payme
 
 ---
 
-## 8. Grounded AI Support & Delay Classifier
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 8. Grounded AI Support & Delay Classifier
 
 `POST /api/support/ask` gathers facts through three read-only tools:
 - `get_order_state` — status, payment status, timestamps, elapsed time in state
@@ -303,7 +303,7 @@ A deterministic ops classifier maps those facts to `ON_TIME`, `PAYMENT_PENDING`,
 
 ---
 
-## 9. Security, Observability & Dashboard
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 9. Security, Observability & Dashboard
 
 - **Route allowlist (`src/lib.rs`):** rejects unknown scanner paths (`/.vscode/*`, `/info.php`, `/@vite/env`, `/actuator/*`, etc.) immediately with `404` before Redis rate limiting, Prometheus path labeling, or `INFO`/`WARN` logs; increments one label-free `blocked_scanner_probes_total` counter.
 - **Unmatched metric cardinality protection:** Prometheus `path` label collapses unmatched paths to `"unmatched"`.
@@ -313,7 +313,7 @@ A deterministic ops classifier maps those facts to `ON_TIME`, `PAYMENT_PENDING`,
 
 ---
 
-## 10. Engineering Trade-offs
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> 10. Engineering Trade-offs
 
 | Decision | Benefit | Trade-off | Upgrade Path |
 |---|---|---|---|

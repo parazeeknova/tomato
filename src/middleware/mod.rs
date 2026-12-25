@@ -19,6 +19,12 @@ const WINDOW_MS: i64 = 60_000;
 /// Per-rider rate limit for `POST /api/riders/{id}/location`.
 pub const LOCATION_LIMIT_PER_MIN: i64 = 120;
 
+/// Per-IP rate limit for `POST /api/auth/login` (prevents repeated demo tenant creation).
+pub const LOGIN_LIMIT_PER_MIN: i64 = 20;
+
+/// Per-actor rate limit for `POST /api/support/ask`.
+pub const SUPPORT_LIMIT_PER_MIN: i64 = 30;
+
 /// Per-actor rate limit for general API routes.
 pub const GENERAL_LIMIT_PER_MIN: i64 = 300;
 
@@ -82,6 +88,10 @@ pub fn is_exempt_path(path: &str) -> bool {
 pub fn classify_rate_bucket(method: &Method, path: &str) -> (&'static str, i64) {
     if *method == Method::POST && path.starts_with("/api/riders/") && path.ends_with("/location") {
         ("location", LOCATION_LIMIT_PER_MIN)
+    } else if *method == Method::POST && path == "/api/auth/login" {
+        ("login", LOGIN_LIMIT_PER_MIN)
+    } else if *method == Method::POST && path == "/api/support/ask" {
+        ("support", SUPPORT_LIMIT_PER_MIN)
     } else {
         ("api", GENERAL_LIMIT_PER_MIN)
     }
@@ -119,6 +129,23 @@ fn extract_forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<std::n
         })
 }
 
+fn client_ip_key(req: &Request) -> String {
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    peer_ip.map_or_else(
+        || "anon".to_owned(),
+        |ip| {
+            let forwarded_ip = is_trusted_proxy(ip)
+                .then(|| extract_forwarded_client_ip(req.headers()))
+                .flatten();
+            format!("ip:{}", forwarded_ip.unwrap_or(ip))
+        },
+    )
+}
+
 fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crate::auth::Claims>) {
     // Match AuthUser anti-smuggling semantics: never fall back to ?token= when Authorization is
     // present.
@@ -140,21 +167,7 @@ fn actor_key_and_claims(req: &Request, jwt_secret: &str) -> (String, Option<crat
         return (format!("actor:{}", claims.sub), Some(claims));
     }
 
-    let peer_ip = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip());
-
-    let key = peer_ip.map_or_else(
-        || "anon".to_owned(),
-        |ip| {
-            let forwarded_ip = is_trusted_proxy(ip)
-                .then(|| extract_forwarded_client_ip(req.headers()))
-                .flatten();
-            format!("ip:{}", forwarded_ip.unwrap_or(ip))
-        },
-    );
-    (key, None)
+    (client_ip_key(req), None)
 }
 
 /// Executes one sliding-window check in Redis.
@@ -203,10 +216,17 @@ pub async fn rate_limit(State(state): State<AppState>, mut req: Request, next: N
     }
 
     let (bucket, limit) = classify_rate_bucket(req.method(), path);
-    let (actor, maybe_claims) = actor_key_and_claims(&req, &state.config.jwt_secret);
-    if let Some(claims) = maybe_claims {
-        req.extensions_mut().insert(claims);
-    }
+    // Login mints a fresh dynamic customer UUID per call, so always key the login bucket by client
+    // IP to prevent bypassing the limit by rotating valid demo bearer tokens.
+    let actor = if bucket == "login" {
+        client_ip_key(&req)
+    } else {
+        let (key, maybe_claims) = actor_key_and_claims(&req, &state.config.jwt_secret);
+        if let Some(claims) = maybe_claims {
+            req.extensions_mut().insert(claims);
+        }
+        key
+    };
     let redis_key = format!("rl:{bucket}:{actor}");
 
     let (allowed, remaining, retry_after) = match check_sliding_window(
@@ -280,6 +300,14 @@ mod tests {
             ("location", LOCATION_LIMIT_PER_MIN)
         );
         assert_eq!(
+            classify_rate_bucket(&Method::POST, "/api/auth/login"),
+            ("login", LOGIN_LIMIT_PER_MIN)
+        );
+        assert_eq!(
+            classify_rate_bucket(&Method::POST, "/api/support/ask"),
+            ("support", SUPPORT_LIMIT_PER_MIN)
+        );
+        assert_eq!(
             classify_rate_bucket(&Method::GET, "/api/orders"),
             ("api", GENERAL_LIMIT_PER_MIN)
         );
@@ -305,5 +333,19 @@ mod tests {
             extract_forwarded_client_ip(&headers),
             "192.0.2.55".parse().ok()
         );
+    }
+
+    #[test]
+    fn client_ip_key_ignores_authorization_header() {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(axum::http::header::AUTHORIZATION, "Bearer fake.jwt.token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let addr: std::net::SocketAddr = "203.0.113.9:4242".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        assert_eq!(client_ip_key(&req), "ip:203.0.113.9");
     }
 }

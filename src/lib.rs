@@ -235,6 +235,7 @@ pub fn is_allowed_path(path: &str) -> bool {
             | "/static/dashboard.js"
             | "/static/htmx.js"
             | "/api/auth/me"
+            | "/api/auth/login"
             | "/api/eval/actors"
             | "/api/orders"
             | "/api/payments/webhook"
@@ -270,8 +271,14 @@ async fn route_allowlist(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Strict CSP applied to the dashboard and API routes (Scalar `/docs` manages its own CDN/inline
+/// assets and is excluded).
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
 /// Applies baseline security response headers to every HTTP response.
 async fn security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_docs = path == "/docs" || path.starts_with("/docs/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -283,6 +290,12 @@ async fn security_headers(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if !is_docs {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(DEFAULT_CSP),
+        );
+    }
     resp
 }
 
@@ -403,6 +416,7 @@ mod tests {
             "/static/dashboard.js",
             "/static/htmx.js",
             "/api/auth/me",
+            "/api/auth/login",
             "/api/eval/actors",
             "/api/orders",
             "/api/orders/123/status",
