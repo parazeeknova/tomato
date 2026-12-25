@@ -17,26 +17,29 @@
     return node;
   }
 
-  function renderSpark(svgId, values, color, unitLabel, maxValId) {
+  function renderLineGraph(svgId, values, palette, unitLabel, maxValId) {
     const svg = document.getElementById(svgId);
     if (!svg) return;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
 
     const w = 600;
-    const h = 130;
-    const padX = 8;
-    const padY = 14;
-    const maxVal = Math.max(1, ...values);
+    const h = 148;
+    const padX = 10;
+    const padTop = 16;
+    const padBottom = 14;
+    const innerW = w - 2 * padX;
+    const innerH = h - padTop - padBottom;
+    const maxVal = Math.max(1, ...values) * 1.1;
 
     const maxEl = document.getElementById(maxValId);
     if (maxEl) {
       const latest = values.length ? values[values.length - 1] : 0;
-      maxEl.textContent = `now ${latest.toFixed(1)} ${unitLabel} · peak ${maxVal.toFixed(1)} ${unitLabel}`;
+      const peak = values.length ? Math.max(...values) : 0;
+      maxEl.textContent = `now ${latest.toFixed(1)} ${unitLabel} · peak ${peak.toFixed(1)} ${unitLabel}`;
     }
 
-    // Horizontal grid lines
     for (let i = 0; i <= 3; i++) {
-      const y = padY + ((h - 2 * padY) * i) / 3;
+      const y = padTop + (innerH * i) / 3;
       svg.appendChild(
         el("line", {
           x1: padX,
@@ -44,60 +47,80 @@
           x2: w - padX,
           y2: y,
           stroke: "var(--grid)",
-          "stroke-width": 1,
+          "stroke-width": i === 3 ? 2 : 1,
         })
       );
     }
 
     if (values.length === 0) return;
 
+    const offset =
+      values.length < MAX_POINTS
+        ? (innerW * (MAX_POINTS - values.length)) / (MAX_POINTS - 1)
+        : 0;
+
     const pts = values.map((v, i) => {
       const x =
         values.length === 1
           ? w - padX
-          : padX + ((w - 2 * padX) * i) / (MAX_POINTS - 1);
-      const ratio = Math.min(1, v / maxVal);
-      const y = h - padY - ratio * (h - 2 * padY);
+          : padX + offset + (innerW * i) / (MAX_POINTS - 1);
+      const ratio = Math.min(1, Math.max(0, v / maxVal));
+      const y = padTop + innerH - ratio * innerH;
       return [x, y];
     });
 
-    // Pad curve to the right when fewer than MAX_POINTS exist
-    const offset =
-      values.length < MAX_POINTS
-        ? ((w - 2 * padX) * (MAX_POINTS - values.length)) / (MAX_POINTS - 1)
-        : 0;
-    const shifted = pts.map(([x, y]) => [x + offset, y]);
-
-    const lineD = shifted
+    const lineD = pts
       .map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`)
       .join(" ");
-    const first = shifted[0];
-    const last = shifted[shifted.length - 1];
-    const areaD = `${lineD} L${last[0].toFixed(1)},${h - padY} L${first[0].toFixed(1)},${h - padY} Z`;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const baseline = padTop + innerH;
+    const areaD = `${lineD} L${last[0].toFixed(1)},${baseline} L${first[0].toFixed(1)},${baseline} Z`;
 
+    // Soft translucent area under line
     svg.appendChild(
       el("path", {
         d: areaD,
-        fill: color,
-        opacity: "0.16",
+        fill: palette.main,
+        opacity: "0.18",
       })
     );
+    // Subtle 3D hard drop shadow beneath the line
+    const shadowD = pts
+      .map(([x, y], i) => `${i === 0 ? "M" : "L"}${(x + 2).toFixed(1)},${(y + 3).toFixed(1)}`)
+      .join(" ");
+    svg.appendChild(
+      el("path", {
+        d: shadowD,
+        fill: "none",
+        stroke: "var(--shadow-3d)",
+        "stroke-width": 2.4,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
+        opacity: "0.55",
+      })
+    );
+    // Crisp foreground line
     svg.appendChild(
       el("path", {
         d: lineD,
         fill: "none",
-        stroke: color,
-        "stroke-width": 2.2,
+        stroke: palette.hi,
+        "stroke-width": 2.4,
         "stroke-linejoin": "round",
         "stroke-linecap": "round",
       })
     );
+    // Square pixel endpoint marker
     svg.appendChild(
-      el("circle", {
-        cx: last[0].toFixed(1),
-        cy: last[1].toFixed(1),
-        r: 3.5,
-        fill: color,
+      el("rect", {
+        x: (last[0] - 3.5).toFixed(1),
+        y: (last[1] - 3.5).toFixed(1),
+        width: 7,
+        height: 7,
+        fill: palette.hi,
+        stroke: palette.lo,
+        "stroke-width": 1.5,
       })
     );
   }
@@ -115,50 +138,68 @@
       latHistory.push(avgMs);
       if (latHistory.length > MAX_POINTS) latHistory.shift();
     }
-    renderSpark("spark-rps", rpsHistory, "var(--red)", "req/s", "spark-rps-meta");
-    renderSpark("spark-lat", latHistory, "var(--green)", "ms", "spark-lat-meta");
+    renderLineGraph(
+      "spark-rps",
+      rpsHistory,
+      { main: "var(--red)", hi: "var(--red-hi)", lo: "var(--red-lo)" },
+      "req/s",
+      "spark-rps-meta"
+    );
+    renderLineGraph(
+      "spark-lat",
+      latHistory,
+      { main: "var(--green)", hi: "var(--green-hi)", lo: "var(--green-lo)" },
+      "ms",
+      "spark-lat-meta"
+    );
   }
 
-  document.body.addEventListener("htmx:afterSwap", (ev) => {
-    if (ev.detail && ev.detail.target && ev.detail.target.id === "stats-region") {
-      pushSampleFromStats();
-    }
-  });
-
-  document.body.addEventListener("htmx:beforeRequest", (ev) => {
-    const elt = ev.detail && ev.detail.elt;
-    if (paused && elt && (elt.id === "stats-region" || elt.id === "logs-region")) {
-      ev.preventDefault();
-    }
-  });
-
-  // Level filter buttons for live logs
-  document.addEventListener("click", (ev) => {
-    const target = ev.target;
-    if (!(target instanceof HTMLElement)) return;
-
-    if (target.dataset.level) {
-      activeLevel = target.dataset.level;
-      document
-        .querySelectorAll("[data-level]")
-        .forEach((b) => b.classList.toggle("active", b === target));
-      const logsRegion = document.getElementById("logs-region");
-      if (logsRegion && window.htmx) {
-        const url = `/dashboard/logs?level=${encodeURIComponent(activeLevel)}`;
-        logsRegion.setAttribute("hx-get", url);
-        window.htmx.process(logsRegion);
-        window.htmx.ajax("GET", url, { target: "#logs-region", swap: "innerHTML" });
+  function init() {
+    document.body.addEventListener("htmx:afterSwap", (ev) => {
+      if (ev.detail && ev.detail.target && ev.detail.target.id === "stats-region") {
+        pushSampleFromStats();
       }
-      return;
-    }
+    });
 
-    if (target.id === "toggle-pause") {
-      paused = !paused;
-      target.textContent = paused ? "Resume" : "Pause";
-      target.classList.toggle("active", paused);
-    }
-  });
+    document.body.addEventListener("htmx:beforeRequest", (ev) => {
+      const elt = ev.detail && ev.detail.elt;
+      if (paused && elt && (elt.id === "stats-region" || elt.id === "logs-region")) {
+        ev.preventDefault();
+      }
+    });
 
-  // Initial render from SSR data
-  pushSampleFromStats();
+    document.addEventListener("click", (ev) => {
+      const target = ev.target;
+      if (!(target instanceof HTMLElement)) return;
+
+      if (target.dataset.level) {
+        activeLevel = target.dataset.level;
+        document
+          .querySelectorAll("[data-level]")
+          .forEach((b) => b.classList.toggle("active", b === target));
+        const logsRegion = document.getElementById("logs-region");
+        if (logsRegion && window.htmx) {
+          const url = `/dashboard/logs?level=${encodeURIComponent(activeLevel)}`;
+          logsRegion.setAttribute("hx-get", url);
+          window.htmx.process(logsRegion);
+          window.htmx.ajax("GET", url, { target: "#logs-region", swap: "innerHTML" });
+        }
+        return;
+      }
+
+      if (target.id === "toggle-pause") {
+        paused = !paused;
+        target.textContent = paused ? "Resume" : "Pause";
+        target.classList.toggle("active", paused);
+      }
+    });
+
+    pushSampleFromStats();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
 })();
