@@ -402,10 +402,21 @@ async fn me(user: AuthUser) -> Json<MeResponse> {
     })
 }
 
-/// Fixed UUIDs for the idempotent dashboard demo customer & restaurant.
-const DEMO_CUSTOMER_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_d001);
-const DEMO_RESTAURANT_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_d002);
-const DEMO_ORDER_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_d003);
+/// Advisory transaction lock key serializing lazy creation of the shared demo restaurant.
+const DEMO_RESTAURANT_LOCK_KEY: i64 = 0x546f_6d61_746f_0001;
+
+/// Display name used to locate/reuse the demo restaurant row without hardcoded UUIDs.
+const DEMO_RESTAURANT_NAME: &str = "Tomato Demo Kitchen";
+
+/// Constant-time string comparison using SHA-256 digests so input lengths are never leaked.
+fn ct_eq_secret(actual: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+
+    let actual_hash = Sha256::digest(actual.as_bytes());
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    actual_hash.ct_eq(&expected_hash).into()
+}
 
 /// Request body for `POST /api/auth/login`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -452,30 +463,14 @@ async fn login(
     State(state): State<AppState>,
     crate::error::AppJson(req): crate::error::AppJson<LoginRequest>,
 ) -> Result<Json<LoginResponse>, AppError> {
-    use subtle::ConstantTimeEq;
-
     if !state.config.demo_login_enabled {
         return Err(AppError::not_found("Demo login is disabled"));
     }
 
-    let email_ok: bool = req
-        .email
-        .trim()
-        .to_ascii_lowercase()
-        .as_bytes()
-        .ct_eq(
-            state
-                .config
-                .demo_login_email
-                .to_ascii_lowercase()
-                .as_bytes(),
-        )
-        .into();
-    let pass_ok: bool = req
-        .password
-        .as_bytes()
-        .ct_eq(state.config.demo_login_password.as_bytes())
-        .into();
+    let email_norm = req.email.trim().to_ascii_lowercase();
+    let expected_email = state.config.demo_login_email.to_ascii_lowercase();
+    let email_ok = ct_eq_secret(&email_norm, &expected_email);
+    let pass_ok = ct_eq_secret(&req.password, &state.config.demo_login_password);
 
     if !(email_ok && pass_ok) {
         return Err(AppError::unauthorized(
@@ -484,72 +479,75 @@ async fn login(
         ));
     }
 
-    // Idempotently ensure the demo customer, restaurant, and one initial sample order exist.
-    sqlx::query(
-        "INSERT INTO users (id, role, name) VALUES ($1, 'customer', 'Demo Customer') \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(DEMO_CUSTOMER_ID)
-    .execute(&state.db)
-    .await?;
+    // Mint a fresh dynamic customer UUID per login so every visitor gets an isolated tenant and
+    // independent rate-limit bucket (never sharing orders or colliding on fixed IDs).
+    let customer_id = Uuid::new_v4();
+    let order_id = Uuid::new_v4();
 
-    sqlx::query(
-        "INSERT INTO users (id, role, name) VALUES ($1, 'restaurant', 'Tomato Demo Kitchen') \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(DEMO_RESTAURANT_ID)
-    .execute(&state.db)
-    .await?;
+    let mut tx = state.db.begin().await?;
 
-    sqlx::query(
-        "INSERT INTO restaurants (id, lat, lng) VALUES ($1, 12.9716, 77.5946) \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(DEMO_RESTAURANT_ID)
-    .execute(&state.db)
-    .await?;
-
-    let existing_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1")
-            .bind(DEMO_CUSTOMER_ID)
-            .fetch_one(&state.db)
-            .await?;
-
-    if existing_count == 0 {
-        let items = serde_json::json!([
-            { "name": "Margherita Pizza", "qty": 1, "price": 299.0 }
-        ]);
-        sqlx::query(
-            "INSERT INTO orders \
-             (id, customer_id, restaurant_id, status, payment_status, total, items, \
-              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng) \
-             VALUES ($1, $2, $3, 'PLACED', 'PENDING', 299.0, $4, \
-                     12.9716, 77.5946, 12.9780, 77.6020) \
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(DEMO_ORDER_ID)
-        .bind(DEMO_CUSTOMER_ID)
-        .bind(DEMO_RESTAURANT_ID)
-        .bind(items)
-        .execute(&state.db)
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(DEMO_RESTAURANT_LOCK_KEY)
+        .execute(&mut *tx)
         .await?;
-    }
 
-    let default_order_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM orders WHERE customer_id = $1 ORDER BY placed_at DESC LIMIT 1",
+    let restaurant_id = if let Some(existing) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT r.id FROM restaurants r \
+         INNER JOIN users u ON u.id = r.id \
+         WHERE u.name = $1 \
+         ORDER BY u.created_at ASC LIMIT 1",
     )
-    .bind(DEMO_CUSTOMER_ID)
-    .fetch_optional(&state.db)
+    .bind(DEMO_RESTAURANT_NAME)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        existing
+    } else {
+        let new_restaurant_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, role, name) VALUES ($1, 'restaurant', $2)")
+            .bind(new_restaurant_id)
+            .bind(DEMO_RESTAURANT_NAME)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO restaurants (id, lat, lng) VALUES ($1, 12.9716, 77.5946)")
+            .bind(new_restaurant_id)
+            .execute(&mut *tx)
+            .await?;
+        new_restaurant_id
+    };
+
+    sqlx::query("INSERT INTO users (id, role, name) VALUES ($1, 'customer', 'Demo Customer')")
+        .bind(customer_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let items = serde_json::json!([
+        { "name": "Margherita Pizza", "qty": 1, "price": 299.0 }
+    ]);
+    sqlx::query(
+        "INSERT INTO orders \
+         (id, customer_id, restaurant_id, status, payment_status, total, items, \
+          pickup_lat, pickup_lng, dropoff_lat, dropoff_lng) \
+         VALUES ($1, $2, $3, 'PLACED', 'PENDING', 299.0, $4, \
+                 12.9716, 77.5946, 12.9780, 77.6020)",
+    )
+    .bind(order_id)
+    .bind(customer_id)
+    .bind(restaurant_id)
+    .bind(items)
+    .execute(&mut *tx)
     .await?;
 
-    let token = issue_token(DEMO_CUSTOMER_ID, Role::Customer, &state.config.jwt_secret)?;
+    tx.commit().await?;
+
+    let token = issue_token(customer_id, Role::Customer, &state.config.jwt_secret)?;
     Ok(Json(LoginResponse {
-        id: DEMO_CUSTOMER_ID,
+        id: customer_id,
         role: Role::Customer,
         email: state.config.demo_login_email.clone(),
         token,
-        demo_restaurant_id: DEMO_RESTAURANT_ID,
-        default_order_id,
+        demo_restaurant_id: restaurant_id,
+        default_order_id: Some(order_id),
     }))
 }
 

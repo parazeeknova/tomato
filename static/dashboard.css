@@ -587,6 +587,11 @@ svg.spark {
 }
 
 .login-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--muted);
@@ -594,6 +599,12 @@ svg.spark {
   border: 1px solid var(--grid);
   padding: 7px 8px;
   margin-bottom: 12px;
+}
+
+.login-hint .btn {
+  padding: 3px 8px;
+  font-size: 9.5px;
+  box-shadow: 2px 2px 0 var(--shadow-3d);
 }
 
 .login-hint code {

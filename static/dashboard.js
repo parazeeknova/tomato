@@ -193,6 +193,7 @@
     const loginForm = document.getElementById("chat-login-form");
     const loginEmail = document.getElementById("login-email");
     const loginPassword = document.getElementById("login-password");
+    const loginFill = document.getElementById("login-fill");
     const loginSubmit = document.getElementById("login-submit");
     const loginError = document.getElementById("login-error");
     const clearBtn = document.getElementById("chat-clear");
@@ -392,11 +393,19 @@
       saveChatState(state);
     });
 
+    if (loginFill) {
+      loginFill.addEventListener("click", () => {
+        loginEmail.value = "demo@tomato.live";
+        loginPassword.value = "tomato-demo-2026";
+        showLoginError("");
+      });
+    }
+
     loginForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       showLoginError("");
       const email = loginEmail.value.trim();
-      const password = loginPassword.value;
+      const password = loginPassword.value.trim();
       if (loginSubmit) loginSubmit.disabled = true;
       try {
         const res = await fetch("/api/auth/login", {

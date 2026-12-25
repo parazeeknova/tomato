@@ -1,5 +1,5 @@
-use std::env;
 use std::path::Path;
+use std::{env, fmt};
 
 use thiserror::Error;
 
@@ -49,7 +49,7 @@ impl LogFormat {
 /// 2. `.env` (gitignored local secret overrides)
 /// 3. `.env.development` (committed local dev defaults)
 /// 4. Typed struct defaults where permitted (lowest priority)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     /// PostgreSQL 19 connection string.
     pub database_url: String,
@@ -89,6 +89,38 @@ pub struct AppConfig {
     pub port: u16,
     /// Active application environment (`development`, `test`, `production`).
     pub app_env: String,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("database_url", &"[REDACTED]")
+            .field("redis_url", &"[REDACTED]")
+            .field("jwt_secret", &"[REDACTED]")
+            .field("payment_webhook_secret", &"[REDACTED]")
+            .field("enable_eval_hooks", &self.enable_eval_hooks)
+            .field("demo_login_enabled", &self.demo_login_enabled)
+            .field("demo_login_email", &self.demo_login_email)
+            .field("demo_login_password", &"[REDACTED]")
+            .field("offer_timeout_ms", &self.offer_timeout_ms)
+            .field("rider_offline_ms", &self.rider_offline_ms)
+            .field(
+                "llm_api_key",
+                &self.llm_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("llm_model", &self.llm_model)
+            .field("log_format", &self.log_format)
+            .field("metrics_log_interval_secs", &self.metrics_log_interval_secs)
+            .field("otel_service_name", &self.otel_service_name)
+            .field(
+                "otel_exporter_otlp_endpoint",
+                &self.otel_exporter_otlp_endpoint,
+            )
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("app_env", &self.app_env)
+            .finish()
+    }
 }
 
 /// Errors produced when loading or validating [`AppConfig`].
@@ -331,5 +363,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn debug_redacts_all_secrets() -> Result<(), ConfigError> {
+        let mut env = base_env();
+        env.insert("LLM_API_KEY".to_owned(), "super_secret_llm_key".to_owned());
+        env.insert(
+            "DEMO_LOGIN_PASSWORD".to_owned(),
+            "super_secret_demo_pw".to_owned(),
+        );
+        let cfg = AppConfig::from_lookup(|k| env.get(k).cloned())?;
+        let rendered = format!("{cfg:?}");
+        for secret in [
+            "super_secret_llm_key",
+            "super_secret_demo_pw",
+            &cfg.jwt_secret,
+            &cfg.payment_webhook_secret,
+            &cfg.database_url,
+            &cfg.redis_url,
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "secret leaked in Debug output: {rendered}"
+            );
+        }
+        assert!(rendered.contains("[REDACTED]"));
+        Ok(())
     }
 }

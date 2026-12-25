@@ -19,6 +19,12 @@ const WINDOW_MS: i64 = 60_000;
 /// Per-rider rate limit for `POST /api/riders/{id}/location`.
 pub const LOCATION_LIMIT_PER_MIN: i64 = 120;
 
+/// Per-IP rate limit for `POST /api/auth/login` (prevents repeated demo tenant creation).
+pub const LOGIN_LIMIT_PER_MIN: i64 = 20;
+
+/// Per-actor rate limit for `POST /api/support/ask`.
+pub const SUPPORT_LIMIT_PER_MIN: i64 = 30;
+
 /// Per-actor rate limit for general API routes.
 pub const GENERAL_LIMIT_PER_MIN: i64 = 300;
 
@@ -82,6 +88,10 @@ pub fn is_exempt_path(path: &str) -> bool {
 pub fn classify_rate_bucket(method: &Method, path: &str) -> (&'static str, i64) {
     if *method == Method::POST && path.starts_with("/api/riders/") && path.ends_with("/location") {
         ("location", LOCATION_LIMIT_PER_MIN)
+    } else if *method == Method::POST && path == "/api/auth/login" {
+        ("login", LOGIN_LIMIT_PER_MIN)
+    } else if *method == Method::POST && path == "/api/support/ask" {
+        ("support", SUPPORT_LIMIT_PER_MIN)
     } else {
         ("api", GENERAL_LIMIT_PER_MIN)
     }
@@ -278,6 +288,14 @@ mod tests {
         assert_eq!(
             classify_rate_bucket(&Method::POST, "/api/riders/abc/location"),
             ("location", LOCATION_LIMIT_PER_MIN)
+        );
+        assert_eq!(
+            classify_rate_bucket(&Method::POST, "/api/auth/login"),
+            ("login", LOGIN_LIMIT_PER_MIN)
+        );
+        assert_eq!(
+            classify_rate_bucket(&Method::POST, "/api/support/ask"),
+            ("support", SUPPORT_LIMIT_PER_MIN)
         );
         assert_eq!(
             classify_rate_bucket(&Method::GET, "/api/orders"),
