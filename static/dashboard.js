@@ -557,6 +557,54 @@
       });
     }
 
+    function createLoadingBubble() {
+      const card = document.createElement("div");
+      card.className = "chat-msg chat-msg-bot chat-msg-loading";
+      card.setAttribute("aria-live", "polite");
+
+      const row = document.createElement("div");
+      row.className = "chat-loading-row";
+
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", "0 0 12 12");
+      svg.setAttribute("width", "18");
+      svg.setAttribute("height", "18");
+      svg.setAttribute("shape-rendering", "crispEdges");
+      svg.setAttribute("class", "tomato-spinner");
+      svg.setAttribute("aria-hidden", "true");
+
+      const parts = [
+        [5, 0, 2, 1, "#2d6a4f"],
+        [2, 1, 2, 1, "#2d6a4f"],
+        [5, 1, 2, 1, "#52b788"],
+        [8, 1, 2, 1, "#2d6a4f"],
+        [2, 2, 8, 1, "#2d6a4f"],
+        [2, 3, 8, 1, "#2b1d1e"],
+        [1, 4, 10, 6, "#e63946"],
+        [3, 4, 2, 2, "#ff7b86"],
+        [9, 5, 2, 5, "#b51d2a"],
+        [3, 10, 6, 1, "#b51d2a"],
+      ];
+      for (const [x, y, w, h, fill] of parts) {
+        const r = document.createElementNS(SVG_NS, "rect");
+        r.setAttribute("x", String(x));
+        r.setAttribute("y", String(y));
+        r.setAttribute("width", String(w));
+        r.setAttribute("height", String(h));
+        r.setAttribute("fill", fill);
+        svg.appendChild(r);
+      }
+
+      const txt = document.createElement("span");
+      txt.className = "chat-loading-text";
+      txt.textContent = "Answering...";
+
+      row.appendChild(svg);
+      row.appendChild(txt);
+      card.appendChild(row);
+      return card;
+    }
+
     async function askQuestion(question) {
       const q = question.trim();
       if (!q || !state.token) return;
@@ -569,6 +617,9 @@
       const myToken = state.token;
       const myOrderId = state.orderId;
       pushMessage({ role: "user", text: q });
+      const loadingEl = createLoadingBubble();
+      messagesEl.appendChild(loadingEl);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
       if (qInput) qInput.value = "";
       if (sendBtn) sendBtn.disabled = true;
       if (tryBtn) tryBtn.disabled = true;
@@ -610,6 +661,7 @@
           pushMessage({ role: "err", text: `Network error: ${err}` });
         }
       } finally {
+        if (loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
         if (myEpoch === sessionEpoch) {
           if (sendBtn) sendBtn.disabled = false;
           if (tryBtn) tryBtn.disabled = false;
