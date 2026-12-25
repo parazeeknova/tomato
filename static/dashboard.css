@@ -54,6 +54,10 @@
   }
 }
 
+[hidden] {
+  display: none !important;
+}
+
 * {
   box-sizing: border-box;
   scrollbar-width: none;

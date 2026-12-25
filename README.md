@@ -188,7 +188,7 @@ curl -sS -X POST "$BASE/api/support/ask" \
 | `GET /api/riders/{id}/offers` | `rider` (self), `admin` | Active non-expired dispatch offers |
 | `POST /api/riders/{id}/offers/{offer_id}/accept` | `rider` (self), `admin` | Lock-ordered atomic offer acceptance |
 | `POST /api/payments/webhook` | HMAC (`X-Signature`) | Raw-body verified & deduplicated payment webhook |
-| `POST /api/support/ask` | Owner / assigned / `admin` | Grounded Meta Muse Ember 1.1 tool-calling Q&A + `delay_reason` (`400 OFF_TOPIC_QUESTION` on off-topic/injection) |
+| `POST /api/support/ask` | Owner / assigned / `admin` | Grounded Meta Muse Ember 1.1 tool-calling Q&A + `delay_reason` (`400 OFF_TOPIC_QUESTION` for queries the keyword/phrase guard classifies as off-topic) |
 | `GET /api/dispatch/surge` | Public | Live demand/supply ratio & surge state |
 | `POST /api/eval/actors` | `ENABLE_EVAL_HOOKS` | Seeds actors + JWTs near `{lat, lng}` |
 
@@ -215,7 +215,7 @@ cargo run --release --bin load_bench -- --base-url https://tomatoapi.przknv.cc -
 ### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Live Load-Test Results (`https://tomatoapi.przknv.cc`)
 
 <p align="center">
-  <img src=".github/assets/tomato_table_live_load.svg" alt="Tomato Live Production Load-Test Results — k6, simulate, and load_bench against https://tomatoapi.przknv.cc with 0 errors" width="100%">
+  <img src=".github/assets/tomato_table_live_load.svg" alt="Tomato Live Production Load-Test Results (https://tomatoapi.przknv.cc): k6 v2.4.0 40 VUs 40s 3,145 reqs 187 flows 0 errors 76.4 req/s med 202.6ms p95 606.2ms; simulate 100 riders 200 orders 200 placed 358 delivered 0 errors disp p50 2.3s p95 5.2s; load_bench 100 VUs 20s 3,258 reqs 0 errors 155.8 req/s p50 305ms p95 397ms p99 653ms. VPS /metrics avg (0 RTT): /offers 0.46ms, /location 0.65ms, /surge 0.48ms, /orders 2.31ms, /webhook 1.76ms, /accept 2.86ms, /track 1.81ms, 38.8 MB VmRSS, 6% CPU." width="100%">
 </p>
 
 ---

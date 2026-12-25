@@ -212,6 +212,17 @@
     const state = loadChatState();
     let newOrderInFlight = false;
     let cooldownTimer = null;
+    let sessionEpoch = 0;
+
+    function resetOrderSelect(label) {
+      while (orderSelect.firstChild) orderSelect.removeChild(orderSelect.firstChild);
+      if (label) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = label;
+        orderSelect.appendChild(opt);
+      }
+    }
 
     function showLoginError(msg) {
       if (!loginError) return;
@@ -330,12 +341,18 @@
     }
 
     function forceLogout(reason) {
+      sessionEpoch += 1;
+      newOrderInFlight = false;
       state.token = "";
       state.email = "";
       state.orderId = "";
       state.restaurantId = "";
       state.messages = [];
       saveChatState(state);
+      resetOrderSelect("");
+      if (sendBtn) sendBtn.disabled = false;
+      if (tryBtn) tryBtn.disabled = false;
+      updateNewOrderButton();
       updateAuthUI();
       renderMessages();
       showLoginError(reason || "");
@@ -343,24 +360,29 @@
 
     async function loadOrders() {
       if (!state.token) return;
+      const myEpoch = sessionEpoch;
+      const myToken = state.token;
+      resetOrderSelect("Loading orders...");
       try {
         const res = await fetch("/api/orders", {
-          headers: { Authorization: `Bearer ${state.token}` },
+          headers: { Authorization: `Bearer ${myToken}` },
         });
+        if (myEpoch !== sessionEpoch) return;
         if (res.status === 401) {
           forceLogout("Session expired — please sign in again.");
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) {
+          resetOrderSelect("Could not load orders — click ↻");
+          return;
+        }
         const data = await res.json();
+        if (myEpoch !== sessionEpoch) return;
         const orders = Array.isArray(data.orders) ? data.orders : [];
-        while (orderSelect.firstChild) orderSelect.removeChild(orderSelect.firstChild);
+        resetOrderSelect("");
 
         if (orders.length === 0) {
-          const opt = document.createElement("option");
-          opt.value = "";
-          opt.textContent = "No orders yet — click New Order";
-          orderSelect.appendChild(opt);
+          resetOrderSelect("No orders yet — click New Order");
           state.orderId = "";
           saveChatState(state);
           return;
@@ -384,7 +406,9 @@
           saveChatState(state);
         }
       } catch (_err) {
-        // Ignore transient network errors.
+        if (myEpoch === sessionEpoch) {
+          resetOrderSelect("Could not load orders — click ↻");
+        }
       }
     }
 
@@ -405,7 +429,7 @@
       ev.preventDefault();
       showLoginError("");
       const email = loginEmail.value.trim();
-      const password = loginPassword.value.trim();
+      const password = loginPassword.value;
       if (loginSubmit) loginSubmit.disabled = true;
       try {
         const res = await fetch("/api/auth/login", {
@@ -422,11 +446,13 @@
           showLoginError(msg);
           return;
         }
+        sessionEpoch += 1;
         state.token = data.token;
         state.email = data.email;
         state.restaurantId = data.demo_restaurant_id || "";
         state.orderId = data.default_order_id || "";
         saveChatState(state);
+        resetOrderSelect("Loading orders...");
         updateAuthUI();
         renderMessages();
         await loadOrders();
@@ -469,6 +495,9 @@
           return;
         }
         newOrderInFlight = true;
+        const myEpoch = sessionEpoch;
+        const myToken = state.token;
+        const myRestaurantId = state.restaurantId;
         state.lastOrderAt = Date.now();
         saveChatState(state);
         updateNewOrderButton();
@@ -481,21 +510,23 @@
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${state.token}`,
+              Authorization: `Bearer ${myToken}`,
               "Idempotency-Key": idemKey,
             },
             body: JSON.stringify({
-              restaurant_id: state.restaurantId,
+              restaurant_id: myRestaurantId,
               items: [{ name: "Margherita Pizza", qty: 1, price: 299.0 }],
               dropoff: { lat: 12.978, lng: 77.602 },
             }),
           });
+          if (myEpoch !== sessionEpoch) return;
           if (res.status === 401) {
             forceLogout("Session expired — please sign in again.");
             return;
           }
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
+            if (myEpoch !== sessionEpoch) return;
             pushMessage({
               role: "err",
               text: (errData.error && errData.error.message) || `Order failed (${res.status})`,
@@ -503,19 +534,25 @@
             return;
           }
           const order = await res.json();
+          if (myEpoch !== sessionEpoch) return;
           state.orderId = order.id;
           saveChatState(state);
           await loadOrders();
+          if (myEpoch !== sessionEpoch) return;
           pushMessage({
             role: "bot",
             status: order.status,
             text: `Created order ${order.id} (total ₹${order.total}). Click Try or ask about it.`,
           });
         } catch (err) {
-          pushMessage({ role: "err", text: `Network error: ${err}` });
+          if (myEpoch === sessionEpoch) {
+            pushMessage({ role: "err", text: `Network error: ${err}` });
+          }
         } finally {
-          newOrderInFlight = false;
-          updateNewOrderButton();
+          if (myEpoch === sessionEpoch) {
+            newOrderInFlight = false;
+            updateNewOrderButton();
+          }
         }
       });
     }
@@ -528,6 +565,9 @@
         return;
       }
 
+      const myEpoch = sessionEpoch;
+      const myToken = state.token;
+      const myOrderId = state.orderId;
       pushMessage({ role: "user", text: q });
       if (qInput) qInput.value = "";
       if (sendBtn) sendBtn.disabled = true;
@@ -538,15 +578,17 @@
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${state.token}`,
+            Authorization: `Bearer ${myToken}`,
           },
-          body: JSON.stringify({ order_id: state.orderId, question: q }),
+          body: JSON.stringify({ order_id: myOrderId, question: q }),
         });
+        if (myEpoch !== sessionEpoch) return;
         if (res.status === 401) {
           forceLogout("Session expired — please sign in again.");
           return;
         }
         const data = await res.json().catch(() => ({}));
+        if (myEpoch !== sessionEpoch) return;
         if (!res.ok) {
           const msg =
             data && data.error && data.error.message
@@ -564,10 +606,14 @@
           facts: data.grounded_facts,
         });
       } catch (err) {
-        pushMessage({ role: "err", text: `Network error: ${err}` });
+        if (myEpoch === sessionEpoch) {
+          pushMessage({ role: "err", text: `Network error: ${err}` });
+        }
       } finally {
-        if (sendBtn) sendBtn.disabled = false;
-        if (tryBtn) tryBtn.disabled = false;
+        if (myEpoch === sessionEpoch) {
+          if (sendBtn) sendBtn.disabled = false;
+          if (tryBtn) tryBtn.disabled = false;
+        }
       }
     }
 
