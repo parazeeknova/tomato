@@ -531,7 +531,9 @@ async fn pick_best_candidate(
          WHERE r.id = ANY($1) \
            AND r.active_order_count + ( \
                SELECT COUNT(*) FROM dispatch_offers d \
+               JOIN orders o ON o.id = d.order_id \
                WHERE d.rider_id = r.id AND d.status = 'PENDING' AND d.expires_at > NOW() \
+                 AND o.status = 'READY' AND o.rider_id IS NULL \
            ) < r.capacity",
     )
     .bind(&ids)

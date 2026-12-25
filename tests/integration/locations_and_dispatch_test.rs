@@ -707,3 +707,67 @@ async fn test_reconcile_does_not_skip_locked_order_past_cursor() {
 
     lock_tx.rollback().await.expect("rollback lock tx");
 }
+
+#[tokio::test]
+async fn test_dispatch_ignores_stale_pending_offer_on_cancelled_order() {
+    let ctx = TestContext::start().await;
+    let server = TestServer::new(ctx.router());
+    let actors = seed_actors(&server, 1, 1, 1, 1).await;
+
+    let cust_tok = actors["customers"][0]["token"].as_str().expect("cust");
+    let rest_id = actors["restaurants"][0]["id"].as_str().expect("rest");
+    let rest_tok = actors["restaurants"][0]["token"]
+        .as_str()
+        .expect("rest tok");
+    let rider_id = Uuid::parse_str(actors["riders"][0]["id"].as_str().expect("r")).expect("uuid");
+    let (rest_lat, rest_lng): (f64, f64) =
+        sqlx::query_as("SELECT lat, lng FROM restaurants WHERE id = $1")
+            .bind(Uuid::parse_str(rest_id).expect("rest uuid"))
+            .fetch_one(&ctx.db)
+            .await
+            .expect("rest coords");
+
+    // Simulate a cancellation race: order is CANCELLED while a fresh PENDING offer still exists
+    // for the sole capacity=1 rider.
+    let cancelled_oid = create_ready_order(
+        &server,
+        &ctx.config.payment_webhook_secret,
+        cust_tok,
+        rest_id,
+        rest_tok,
+        json!({ "lat": rest_lat + 0.002, "lng": rest_lng }),
+    )
+    .await;
+    sqlx::query("UPDATE orders SET status = 'CANCELLED', cancelled_at = NOW() WHERE id = $1")
+        .bind(cancelled_oid)
+        .execute(&ctx.db)
+        .await
+        .expect("cancel order");
+    sqlx::query(
+        "INSERT INTO dispatch_offers (order_id, rider_id, status, expires_at) \
+         VALUES ($1, $2, 'PENDING', NOW() + interval '30 seconds')",
+    )
+    .bind(cancelled_oid)
+    .bind(rider_id)
+    .execute(&ctx.db)
+    .await
+    .expect("insert stale pending offer");
+
+    // A new READY unassigned order must still be offered to this rider immediately.
+    let fresh_oid = create_ready_order(
+        &server,
+        &ctx.config.payment_webhook_secret,
+        cust_tok,
+        rest_id,
+        rest_tok,
+        json!({ "lat": rest_lat + 0.003, "lng": rest_lng }),
+    )
+    .await;
+    let offer_id = dispatch_order(&ctx.db, &ctx.redis, 30_000, 60_000, fresh_oid)
+        .await
+        .expect("dispatch fresh order");
+    assert!(
+        offer_id.is_some(),
+        "stale PENDING offer on CANCELLED order must not block rider eligibility"
+    );
+}
