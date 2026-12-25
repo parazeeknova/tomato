@@ -192,7 +192,7 @@ impl AppConfig {
             },
         )?;
 
-        let default_metrics_interval = u64::from(!app_env.eq_ignore_ascii_case("test")) * 30;
+        let default_metrics_interval = u64::from(app_env.eq_ignore_ascii_case("development")) * 30;
 
         Ok(Self {
             database_url: required("DATABASE_URL")?,
@@ -273,6 +273,7 @@ mod tests {
         env.insert("APP_ENV".to_owned(), "production".to_owned());
         let cfg = AppConfig::from_lookup(|k| env.get(k).cloned())?;
         assert_eq!(cfg.log_format, LogFormat::Json);
+        assert_eq!(cfg.metrics_log_interval_secs, 0);
         Ok(())
     }
 

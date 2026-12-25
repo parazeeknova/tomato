@@ -208,6 +208,7 @@ pub fn init_telemetry(config: &AppConfig) -> TelemetryGuard {
             let fmt_layer = tracing_subscriber::fmt::layer()
                 .json()
                 .with_current_span(true)
+                .with_span_list(false)
                 .with_target(true);
 
             #[cfg(feature = "otel")]
@@ -224,10 +225,16 @@ pub fn init_telemetry(config: &AppConfig) -> TelemetryGuard {
 pub async fn track_http_metrics(req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().as_str().to_owned();
-    let path = req
+    let matched_path = req
         .extensions()
         .get::<MatchedPath>()
-        .map_or_else(|| req.uri().path().to_owned(), |m| m.as_str().to_owned());
+        .map(|m| m.as_str().to_owned());
+    // Prevent unbounded Prometheus label cardinality on random 404/scanner paths.
+    let metric_path = matched_path
+        .clone()
+        .unwrap_or_else(|| "unmatched".to_owned());
+    let log_path: String =
+        matched_path.unwrap_or_else(|| req.uri().path().chars().take(128).collect());
 
     gauge!("http_requests_in_flight").increment(1.0);
     let response = next.run(req).await;
@@ -242,24 +249,25 @@ pub async fn track_http_metrics(req: Request, next: Next) -> Response {
     counter!(
         "http_requests_total",
         "method" => method.clone(),
-        "path" => path.clone(),
+        "path" => metric_path.clone(),
         "status" => status_str.clone()
     )
     .increment(1);
     histogram!(
         "http_request_duration_seconds",
         "method" => method.clone(),
-        "path" => path.clone(),
+        "path" => metric_path,
         "status" => status_str
     )
     .record(latency_secs);
 
-    // Avoid spamming access logs on scrape endpoints.
-    if path != "/metrics" {
+    // Avoid spamming INFO access logs on high-frequency probe/scrape endpoints.
+    let is_quiet_probe = matches!(log_path.as_str(), "/metrics" | "/health") && status < 400;
+    if !is_quiet_probe {
         if status >= 500 {
             tracing::error!(
                 method = %method,
-                path = %path,
+                path = %log_path,
                 status,
                 latency_ms = format_args!("{latency_ms:.2}"),
                 "http request completed"
@@ -267,7 +275,7 @@ pub async fn track_http_metrics(req: Request, next: Next) -> Response {
         } else if status >= 400 {
             tracing::warn!(
                 method = %method,
-                path = %path,
+                path = %log_path,
                 status,
                 latency_ms = format_args!("{latency_ms:.2}"),
                 "http request completed"
@@ -275,7 +283,7 @@ pub async fn track_http_metrics(req: Request, next: Next) -> Response {
         } else {
             tracing::info!(
                 method = %method,
-                path = %path,
+                path = %log_path,
                 status,
                 latency_ms = format_args!("{latency_ms:.2}"),
                 "http request completed"
