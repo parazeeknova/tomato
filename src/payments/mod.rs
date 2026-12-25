@@ -266,7 +266,12 @@ async fn process_payment_succeeded(
         amount = event.data.amount,
         "payment.succeeded processed"
     );
-    publish_tracking_event(&state.redis, &order).await;
+    let redis = state.redis.clone();
+    let order_for_task = order.clone();
+    let post_commit = tokio::spawn(async move {
+        publish_tracking_event(&redis, &order_for_task).await;
+    });
+    let _ = post_commit.await;
 
     Ok(WebhookResponse {
         status: "processed",
@@ -321,6 +326,31 @@ async fn handle_webhook(
         return Err(AppError::bad_request(
             "VALIDATION_ERROR",
             "Webhook event id and type must be non-empty",
+        ));
+    }
+
+    if event.id.chars().count() > 256 || event.event_type.chars().count() > 64 {
+        // Preserve idempotent 200 acknowledgement for legacy events stored before this limit.
+        let already_processed: Option<String> =
+            sqlx::query_scalar("SELECT event_id FROM processed_webhooks WHERE event_id = $1")
+                .bind(&event.id)
+                .fetch_optional(&state.db)
+                .await?;
+        if already_processed.is_some() {
+            tracing::info!(event_id = %event.id, "duplicate legacy payment webhook ignored");
+            return Ok((
+                StatusCode::OK,
+                Json(WebhookResponse {
+                    status: "duplicate",
+                    event_id: event.id,
+                    order_id: Some(event.data.order_id),
+                    order_status: None,
+                }),
+            ));
+        }
+        return Err(AppError::bad_request(
+            "VALIDATION_ERROR",
+            "Webhook event id or type exceeds maximum allowed length",
         ));
     }
 

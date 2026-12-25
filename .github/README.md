@@ -141,11 +141,8 @@ just dev_stack
 Standalone helpers remain available if you want manual control: `just dev_up`, `just dev_down`, `just dev_logs`, and `just migrate`.
 
 Once running:
-- **Live Deployment:** `https://tomatoapi.przknv.cc` ([`/health`](https://tomatoapi.przknv.cc/health) · [`/docs`](https://tomatoapi.przknv.cc/docs) · [`/metrics`](https://tomatoapi.przknv.cc/metrics))
-- **Local Health:** `http://localhost:8080/health`
-- **Local Interactive OpenAPI Docs (Scalar):** `http://localhost:8080/docs`
-- **Local OpenAPI JSON Spec:** `http://localhost:8080/openapi.json`
-- **Local Prometheus Metrics:** `http://localhost:8080/metrics`
+- **Live Deployment:** [`https://tomatoapi.przknv.cc`](https://tomatoapi.przknv.cc) — [Dashboard (`/` )](https://tomatoapi.przknv.cc/) · [OpenAPI (`/docs`)](https://tomatoapi.przknv.cc/docs) · [`/openapi.json`](https://tomatoapi.przknv.cc/openapi.json) · [Health (`/health`)](https://tomatoapi.przknv.cc/health) · [Metrics (`/metrics`)](https://tomatoapi.przknv.cc/metrics)
+- **Local defaults:** same paths on `http://localhost:8080` when running via `just run`.
 
 ---
 
@@ -164,6 +161,7 @@ All errors use a single envelope:
 
 | Method & Path | Role / Auth | Purpose |
 |---|---|---|
+| `GET /` | Public | Lightweight Askama + htmx 2 live dashboard (traffic, latency vs README, logs) |
 | `GET /health` | Public | Liveness & service metadata |
 | `GET /metrics` | Public | Prometheus runtime & HTTP metrics |
 | `GET /docs` | Public | Scalar interactive OpenAPI UI |
@@ -202,10 +200,10 @@ just test_integration
 just deny
 
 # 100-rider / 300-order concurrency simulator (use --orders 200 for the 200-order smoke run)
-just sim --base-url http://localhost:8080 --riders 100 --orders 300 --duration-secs 120
+just sim --base-url https://tomatoapi.przknv.cc --riders 100 --orders 300 --duration-secs 120
 
 # k6-style Rust HTTP ramp load benchmark (VUs, percentiles, SLA exit code)
-cargo run --release --bin load_bench -- --base-url http://localhost:8080 --vus 100 --duration-secs 20 --ramp-secs 5 --p95-ms 250 --max-error-rate 0.01
+cargo run --release --bin load_bench -- --base-url https://tomatoapi.przknv.cc --vus 100 --duration-secs 20 --ramp-secs 5 --p95-ms 800 --max-error-rate 0.01
 ```
 
 ---

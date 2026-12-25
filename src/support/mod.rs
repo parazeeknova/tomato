@@ -28,8 +28,12 @@ use crate::orders::state_machine::{OrderStatus, PaymentStatus};
 /// Default OpenAI-compatible base URL when calling Meta Muse Ember 1.1.
 const DEFAULT_LLM_ENDPOINT: &str = "https://api.meta.ai/v1/chat/completions";
 
-/// Timeout for upstream LLM calls before falling back to deterministic rendering.
+/// Timeout for an individual upstream LLM request.
 const LLM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Total deadline across all tool-call rounds so the deterministic fallback always runs before
+/// the outer 30s HTTP request timeout.
+const LLM_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Deterministic operational delay classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -491,6 +495,8 @@ async fn collect_grounded_facts(
     })
 }
 
+const MAX_QUESTION_LEN: usize = 1_000;
+
 /// Answers an order support question using grounded DB/Redis tool outputs, deterministic delay
 /// classification, and Meta Muse Ember 1.1 with deterministic fallback.
 #[utoipa::path(
@@ -517,6 +523,12 @@ async fn ask_support(
             "question must be non-empty",
         ));
     }
+    if req.question.chars().count() > MAX_QUESTION_LEN {
+        return Err(AppError::bad_request(
+            "VALIDATION_ERROR",
+            format!("question must not exceed {MAX_QUESTION_LEN} characters"),
+        ));
+    }
 
     let Some(row) = OrderRow::fetch_by_id(&state.db, req.order_id).await? else {
         return Err(AppError::not_found("Order not found"));
@@ -528,15 +540,30 @@ async fn ask_support(
     let delay_reason = classify_delay(&facts);
 
     let answer = if let Some(api_key) = state.config.llm_api_key.as_deref() {
-        try_llm_answer(
-            api_key,
-            &state.config.llm_model,
-            &req.question,
-            delay_reason,
-            &facts,
+        match tokio::time::timeout(
+            LLM_TOTAL_TIMEOUT,
+            try_llm_answer(
+                api_key,
+                &state.config.llm_model,
+                &req.question,
+                delay_reason,
+                &facts,
+            ),
         )
         .await
-        .unwrap_or_else(|| render_fallback_answer(delay_reason, &facts))
+        {
+            Ok(Some(text)) => text,
+            Ok(None) => render_fallback_answer(delay_reason, &facts),
+            Err(_) => {
+                tracing::warn!(
+                    order_id = %req.order_id,
+                    model = %state.config.llm_model,
+                    budget_secs = LLM_TOTAL_TIMEOUT.as_secs(),
+                    "LLM support loop exceeded total budget; returning deterministic fallback"
+                );
+                render_fallback_answer(delay_reason, &facts)
+            },
+        }
     } else {
         render_fallback_answer(delay_reason, &facts)
     };
