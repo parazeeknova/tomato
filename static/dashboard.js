@@ -154,6 +154,304 @@
     );
   }
 
+  const CHAT_KEY = "tomato_support_chat_v1";
+
+  function loadChatState() {
+    try {
+      const raw = localStorage.getItem(CHAT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          return {
+            orderId: typeof parsed.orderId === "string" ? parsed.orderId : "",
+            token: typeof parsed.token === "string" ? parsed.token : "",
+            messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
+          };
+        }
+      }
+    } catch (_err) {
+      // Ignore storage errors (private mode / quota).
+    }
+    return { orderId: "", token: "", messages: [] };
+  }
+
+  function saveChatState(state) {
+    try {
+      localStorage.setItem(
+        CHAT_KEY,
+        JSON.stringify({
+          orderId: state.orderId,
+          token: state.token,
+          messages: state.messages.slice(-40),
+        })
+      );
+    } catch (_err) {
+      // Ignore storage errors.
+    }
+  }
+
+  function initSupportChat() {
+    const messagesEl = document.getElementById("chat-messages");
+    const metaEl = document.getElementById("chat-meta");
+    const credsEl = document.getElementById("chat-creds");
+    const orderInput = document.getElementById("chat-order-id");
+    const tokenInput = document.getElementById("chat-token");
+    const qInput = document.getElementById("chat-question");
+    const form = document.getElementById("chat-form");
+    const sendBtn = document.getElementById("chat-send");
+    const seedBtn = document.getElementById("chat-seed");
+    const credsBtn = document.getElementById("chat-creds-toggle");
+    const clearBtn = document.getElementById("chat-clear");
+    if (!messagesEl || !form || !qInput || !orderInput || !tokenInput) return;
+
+    const state = loadChatState();
+    orderInput.value = state.orderId;
+    tokenInput.value = state.token;
+
+    function renderMeta() {
+      if (!metaEl) return;
+      metaEl.textContent = "";
+      if (state.orderId && state.token) {
+        metaEl.textContent = `Order: ${state.orderId} (saved locally in browser)`;
+      } else {
+        metaEl.textContent = "No order selected — click Demo Order or open Auth.";
+      }
+    }
+
+    function renderMessages() {
+      while (messagesEl.firstChild) messagesEl.removeChild(messagesEl.firstChild);
+      if (state.messages.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "Ask about an order via POST /api/support/ask. History stays in your browser only.";
+        messagesEl.appendChild(empty);
+        return;
+      }
+
+      for (const m of state.messages) {
+        const card = document.createElement("div");
+        card.className = `chat-msg chat-msg-${m.role}`;
+
+        const hdr = document.createElement("div");
+        hdr.className = "chat-msg-hdr";
+        const roleSpan = document.createElement("span");
+        roleSpan.textContent = m.role === "user" ? "YOU" : m.role === "err" ? "ERROR" : "TOMATO SUPPORT";
+        hdr.appendChild(roleSpan);
+
+        if (m.status) {
+          const st = document.createElement("span");
+          st.className = "pill pill-INFO";
+          st.textContent = m.status;
+          hdr.appendChild(st);
+        }
+        if (m.reason) {
+          const rs = document.createElement("span");
+          rs.className = `pill ${m.reason === "ON_TIME" || m.reason === "DELIVERED" ? "pill-INFO" : "pill-WARN"}`;
+          rs.textContent = m.reason;
+          hdr.appendChild(rs);
+        }
+        if (typeof m.eta === "number") {
+          const eta = document.createElement("span");
+          eta.textContent = `ETA ${m.eta}s`;
+          hdr.appendChild(eta);
+        }
+
+        const body = document.createElement("div");
+        body.className = "chat-msg-body";
+        body.textContent = m.text;
+
+        card.appendChild(hdr);
+        card.appendChild(body);
+
+        if (m.facts) {
+          const det = document.createElement("details");
+          det.className = "chat-facts";
+          const sum = document.createElement("summary");
+          sum.textContent = "grounded_facts";
+          const pre = document.createElement("pre");
+          pre.textContent = JSON.stringify(m.facts, null, 2);
+          det.appendChild(sum);
+          det.appendChild(pre);
+          card.appendChild(det);
+        }
+
+        messagesEl.appendChild(card);
+      }
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function pushMessage(msg) {
+      state.messages.push(msg);
+      if (state.messages.length > 40) state.messages.shift();
+      saveChatState(state);
+      renderMessages();
+    }
+
+    orderInput.addEventListener("input", () => {
+      state.orderId = orderInput.value.trim();
+      saveChatState(state);
+      renderMeta();
+    });
+    tokenInput.addEventListener("input", () => {
+      state.token = tokenInput.value.trim();
+      saveChatState(state);
+      renderMeta();
+    });
+
+    if (credsBtn && credsEl) {
+      credsBtn.addEventListener("click", () => {
+        credsEl.hidden = !credsEl.hidden;
+        credsBtn.classList.toggle("active", !credsEl.hidden);
+      });
+    }
+
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        state.messages = [];
+        saveChatState(state);
+        renderMessages();
+      });
+    }
+
+    if (seedBtn) {
+      seedBtn.addEventListener("click", async () => {
+        seedBtn.disabled = true;
+        const orig = seedBtn.textContent;
+        seedBtn.textContent = "Seeding...";
+        try {
+          const actorsRes = await fetch("/api/eval/actors", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              riders: 1,
+              restaurants: 1,
+              customers: 1,
+              near: { lat: 12.9716, lng: 77.5946 },
+              rider_capacity: 2,
+            }),
+          });
+          if (!actorsRes.ok) {
+            const errTxt = await actorsRes.text();
+            pushMessage({
+              role: "err",
+              text: actorsRes.status === 404
+                ? "Eval hooks disabled — paste an Order ID and JWT under Auth."
+                : `Demo seed failed (${actorsRes.status}): ${errTxt}`,
+            });
+            return;
+          }
+          const actors = await actorsRes.json();
+          const cust = actors.customers[0];
+          const rest = actors.restaurants[0];
+          const idemKey =
+            typeof crypto !== "undefined" && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `demo-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+          const orderRes = await fetch("/api/orders", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${cust.token}`,
+              "Idempotency-Key": idemKey,
+            },
+            body: JSON.stringify({
+              restaurant_id: rest.id,
+              items: [{ name: "Margherita Pizza", qty: 1, price: 299.0 }],
+              dropoff: { lat: 12.978, lng: 77.602 },
+            }),
+          });
+          if (!orderRes.ok) {
+            pushMessage({
+              role: "err",
+              text: `Order creation failed (${orderRes.status}): ${await orderRes.text()}`,
+            });
+            return;
+          }
+          const order = await orderRes.json();
+          state.orderId = order.id;
+          state.token = cust.token;
+          orderInput.value = order.id;
+          tokenInput.value = cust.token;
+          saveChatState(state);
+          renderMeta();
+          pushMessage({
+            role: "bot",
+            status: order.status,
+            text: `Seeded demo order ${order.id} (total ${order.total}). Try asking "Where is my order?" or "Why is it late?".`,
+          });
+        } catch (err) {
+          pushMessage({ role: "err", text: `Network error: ${err}` });
+        } finally {
+          seedBtn.disabled = false;
+          seedBtn.textContent = orig;
+        }
+      });
+    }
+
+    async function askQuestion(question) {
+      const q = question.trim();
+      if (!q) return;
+      if (!state.orderId || !state.token) {
+        if (credsEl) credsEl.hidden = false;
+        pushMessage({
+          role: "err",
+          text: "Click Demo Order or enter an Order UUID and Bearer JWT under Auth first.",
+        });
+        return;
+      }
+
+      pushMessage({ role: "user", text: q });
+      qInput.value = "";
+      if (sendBtn) sendBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/support/ask", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${state.token}`,
+          },
+          body: JSON.stringify({ order_id: state.orderId, question: q }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg =
+            data && data.error && data.error.message
+              ? `${data.error.code}: ${data.error.message}`
+              : `Request failed (${res.status})`;
+          pushMessage({ role: "err", text: msg });
+          return;
+        }
+        pushMessage({
+          role: "bot",
+          text: data.answer || "(no answer)",
+          status: data.order_status,
+          reason: data.delay_reason,
+          eta: data.eta_seconds,
+          facts: data.grounded_facts,
+        });
+      } catch (err) {
+        pushMessage({ role: "err", text: `Network error: ${err}` });
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    }
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void askQuestion(qInput.value);
+    });
+
+    document.querySelectorAll("[data-prompt]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        void askQuestion(chip.getAttribute("data-prompt") || "");
+      });
+    });
+
+    renderMeta();
+    renderMessages();
+  }
+
   function init() {
     document.body.addEventListener("htmx:afterSwap", (ev) => {
       if (ev.detail && ev.detail.target && ev.detail.target.id === "stats-region") {
@@ -195,6 +493,7 @@
     });
 
     pushSampleFromStats();
+    initSupportChat();
   }
 
   if (document.readyState === "loading") {

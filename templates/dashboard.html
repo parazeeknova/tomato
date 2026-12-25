@@ -114,26 +114,56 @@
         </div>
       </section>
 
-      <section class="panel logs-panel">
-        <div class="panel-hdr">
-          <span class="hdr-tag">LIVE SERVER LOGS · RING 200 (INFO+)</span>
-          <div class="controls">
-            <button class="btn active" type="button" data-level="ALL">ALL</button>
-            <button class="btn" type="button" data-level="INFO">INFO</button>
-            <button class="btn" type="button" data-level="WARN">WARN</button>
-            <button class="btn" type="button" data-level="ERROR">ERROR</button>
+      <div class="grid-logs-chat">
+        <section class="panel logs-panel">
+          <div class="panel-hdr">
+            <span class="hdr-tag">LIVE SERVER LOGS · RING 200 (INFO+)</span>
+            <div class="controls">
+              <button class="btn active" type="button" data-level="ALL">ALL</button>
+              <button class="btn" type="button" data-level="INFO">INFO</button>
+              <button class="btn" type="button" data-level="WARN">WARN</button>
+              <button class="btn" type="button" data-level="ERROR">ERROR</button>
+            </div>
           </div>
-        </div>
-        <div
-          id="logs-region"
-          class="logs-box"
-          hx-get="/dashboard/logs?level=ALL"
-          hx-trigger="every 3s"
-          hx-swap="innerHTML"
-        >
-          {{ logs_html|safe }}
-        </div>
-      </section>
+          <div
+            id="logs-region"
+            class="logs-box"
+            hx-get="/dashboard/logs?level=ALL"
+            hx-trigger="every 3s"
+            hx-swap="innerHTML"
+          >
+            {{ logs_html|safe }}
+          </div>
+        </section>
+
+        <section class="panel chat-panel">
+          <div class="panel-hdr">
+            <span>AI SUPPORT CHAT · M7</span>
+            <div class="controls">
+              <button id="chat-seed" class="btn" type="button">Demo Order</button>
+              <button id="chat-creds-toggle" class="btn" type="button">Auth</button>
+              <button id="chat-clear" class="btn" type="button">Clear</button>
+            </div>
+          </div>
+          <div id="chat-creds" class="chat-creds" hidden>
+            <input id="chat-order-id" class="chat-input" type="text" placeholder="Order UUID (e.g. from POST /api/orders)" autocomplete="off">
+            <input id="chat-token" class="chat-input" type="password" placeholder="Bearer JWT (customer / restaurant / rider / admin)" autocomplete="off">
+            <div class="chat-creds-note">Stored only in browser localStorage. Never saved on server.</div>
+          </div>
+          <div id="chat-meta" class="chat-meta">No order selected — click <strong>Demo Order</strong> or set <strong>Auth</strong>.</div>
+          <div id="chat-messages" class="chat-messages">
+            <div class="empty">Ask about an order via <code>POST /api/support/ask</code>. History stays in your browser only.</div>
+          </div>
+          <div class="chat-chips">
+            <button class="chip" type="button" data-prompt="Where is my order?">Where is my order?</button>
+            <button class="chip" type="button" data-prompt="Why is it late?">Why is it late?</button>
+          </div>
+          <form id="chat-form" class="chat-form" autocomplete="off">
+            <input id="chat-question" class="chat-input" type="text" maxlength="1000" placeholder="Ask about your order status or delay...">
+            <button id="chat-send" class="btn btn-send" type="submit">Send</button>
+          </form>
+        </section>
+      </div>
 
       <footer class="foot">
         <a href="/docs">API Reference → /docs</a>
