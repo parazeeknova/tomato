@@ -713,6 +713,39 @@ svg.spark {
   border-color: var(--green-lo);
 }
 
+.chat-msg-loading {
+  border-color: var(--red-lo);
+  background: var(--card);
+}
+
+.chat-loading-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-loading-text {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  animation: tomato-pulse 1.2s ease-in-out infinite;
+}
+
+.tomato-spinner {
+  flex-shrink: 0;
+  animation: tomato-bob 0.8s steps(2, end) infinite;
+}
+
+@keyframes tomato-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+
+@keyframes tomato-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
 .chat-msg-err {
   align-self: stretch;
   border-color: var(--red);
