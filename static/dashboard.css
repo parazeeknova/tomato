@@ -557,18 +557,100 @@ svg.spark {
   font-size: 11px;
 }
 
-.chat-creds {
+.chat-login-view {
+  flex: 1;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  background: var(--row-alt);
-  border-bottom: 2px solid var(--grid);
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: var(--row-base);
 }
 
-.chat-creds-note {
-  font-size: 10px;
+.chat-login-view[hidden],
+.chat-app-view[hidden] {
+  display: none;
+}
+
+.login-box {
+  width: 100%;
+  background: var(--card);
+  border: 2px solid var(--frame);
+  box-shadow: 4px 4px 0 var(--shadow-3d);
+  padding: 16px;
+}
+
+.login-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--ink);
+  margin-bottom: 8px;
+}
+
+.login-hint {
+  font-size: 10.5px;
+  line-height: 1.5;
   color: var(--muted);
+  background: var(--row-alt);
+  border: 1px solid var(--grid);
+  padding: 7px 8px;
+  margin-bottom: 12px;
+}
+
+.login-hint code {
+  color: var(--red-ink);
+  font-weight: 700;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.login-label {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.login-error {
+  margin-top: 10px;
+  padding: 7px 8px;
+  font-size: 10.5px;
+  color: var(--red-ink);
+  background: var(--pill-warn);
+  border: 1px solid var(--red);
+}
+
+.chat-app-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-order-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--row-alt);
+  border-bottom: 2px solid var(--grid);
+  flex-shrink: 0;
+}
+
+.chat-select {
+  font-size: 10.5px;
+  padding: 5px 6px;
+}
+
+.chat-order-bar .btn {
+  padding: 5px 8px;
+  font-size: 10px;
+  white-space: nowrap;
+  box-shadow: 2px 2px 0 var(--shadow-3d);
 }
 
 .chat-meta {

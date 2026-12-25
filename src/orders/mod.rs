@@ -7,9 +7,11 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
@@ -612,9 +614,106 @@ async fn update_order_status(
     Ok(Json(order))
 }
 
+/// Summary row returned by `GET /api/orders`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OrderSummary {
+    /// Order UUID.
+    pub id: Uuid,
+    /// Current lifecycle status.
+    pub status: OrderStatus,
+    /// Current payment status.
+    pub payment_status: PaymentStatus,
+    /// Order total amount.
+    pub total: f64,
+    /// Placement timestamp.
+    pub placed_at: DateTime<Utc>,
+}
+
+/// Response body for `GET /api/orders`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ListOrdersResponse {
+    /// Recent orders accessible to the authenticated actor (newest first, up to 25).
+    pub orders: Vec<OrderSummary>,
+}
+
+/// Lists recent orders accessible to the authenticated actor (newest first, up to 25).
+#[utoipa::path(
+    get,
+    path = "/api/orders",
+    tag = "orders",
+    responses(
+        (status = 200, description = "Recent accessible orders", body = ListOrdersResponse),
+        (status = 401, description = "Unauthorized", body = crate::error::ErrorEnvelope)
+    )
+)]
+async fn list_orders(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<ListOrdersResponse>, AppError> {
+    let rows: Vec<(Uuid, String, String, f64, DateTime<Utc>)> = match user.role {
+        Role::Customer => {
+            sqlx::query_as(
+                "SELECT id, status, payment_status, total, placed_at \
+                 FROM orders WHERE customer_id = $1 \
+                 ORDER BY placed_at DESC LIMIT 25",
+            )
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?
+        },
+        Role::Restaurant => {
+            sqlx::query_as(
+                "SELECT id, status, payment_status, total, placed_at \
+                 FROM orders WHERE restaurant_id = $1 \
+                 ORDER BY placed_at DESC LIMIT 25",
+            )
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?
+        },
+        Role::Rider => {
+            sqlx::query_as(
+                "SELECT id, status, payment_status, total, placed_at \
+                 FROM orders WHERE rider_id = $1 \
+                 ORDER BY placed_at DESC LIMIT 25",
+            )
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?
+        },
+        Role::Admin => {
+            sqlx::query_as(
+                "SELECT id, status, payment_status, total, placed_at \
+                 FROM orders ORDER BY placed_at DESC LIMIT 25",
+            )
+            .fetch_all(&state.db)
+            .await?
+        },
+    };
+
+    let mut orders = Vec::with_capacity(rows.len());
+    for (id, status_s, payment_s, total, placed_at) in rows {
+        let status = status_s
+            .parse::<OrderStatus>()
+            .map_err(|err| AppError::internal(std::io::Error::other(err)))?;
+        let payment_status = payment_s
+            .parse::<PaymentStatus>()
+            .map_err(|err| AppError::internal(std::io::Error::other(err)))?;
+        orders.push(OrderSummary {
+            id,
+            status,
+            payment_status,
+            total,
+            placed_at,
+        });
+    }
+
+    Ok(Json(ListOrdersResponse { orders }))
+}
+
 /// Registers order routes onto an [`OpenApiRouter`].
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
-        .routes(routes!(create_order))
+        .routes(routes!(list_orders, create_order))
         .routes(routes!(get_order, update_order_status))
 }

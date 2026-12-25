@@ -89,6 +89,9 @@ cp .env.example .env   # optional — only needed for LLM_API_KEY, OTel, or port
 | `JWT_SECRET` | dev default *(override in prod)* | HS256 JWT signing secret |
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 secret for `POST /api/payments/webhook` |
 | `ENABLE_EVAL_HOOKS` | `false` (`true` in dev & eval deploy) | Enables `POST /api/eval/actors` (`404` when `false`) |
+| `DEMO_LOGIN_ENABLED` | mirrors `ENABLE_EVAL_HOOKS` | Enables `POST /api/auth/login` demo login for the dashboard AI chat |
+| `DEMO_LOGIN_EMAIL` | `demo@tomato.live` | Demo customer login email shown on the dashboard login form |
+| `DEMO_LOGIN_PASSWORD` | `tomato-demo-2026` | Demo customer login password shown on the dashboard login form |
 | `OFFER_TIMEOUT_MS` | `30000` | Dispatch offer acceptance window |
 | `RIDER_OFFLINE_MS` | `60000` | Rider heartbeat silence threshold |
 | `LLM_MODEL` | `muse-ember-1.1` | Meta Muse Ember 1.1 model for `POST /api/support/ask` |
@@ -101,7 +104,7 @@ cp .env.example .env   # optional — only needed for LLM_API_KEY, OTel, or port
 
 ## Test Logins & Evaluation Quickstart
 
-There are no hardcoded static passwords—test actors and signed HS256 JWTs for all roles are minted on demand via **`POST /api/eval/actors`** (or via the **Demo Order** button in the AI Support Chat on [`/`](https://tomatoapi.przknv.cc/)).
+There is a single least-privilege demo customer login for the dashboard AI Support Chat (`demo@tomato.live` / `tomato-demo-2026` via `POST /api/auth/login`, enabled when `DEMO_LOGIN_ENABLED=true` — defaults to `ENABLE_EVAL_HOOKS`). For full multi-role testing (`rider`, `restaurant`, `customer`), signed HS256 JWTs are minted on demand via **`POST /api/eval/actors`**.
 
 ### 1. Mint Test Actors & JWTs
 ```bash
@@ -171,6 +174,8 @@ curl -sS -X POST "$BASE/api/support/ask" \
 | `GET /metrics` | Public | Prometheus runtime & HTTP metrics |
 | `GET /docs` | Public | Scalar interactive OpenAPI UI (`/openapi.json` raw spec) |
 | `GET /api/auth/me` | Bearer JWT | Validates token and returns actor ID + role |
+| `POST /api/auth/login` | `DEMO_LOGIN_ENABLED` | Demo customer login (`demo@tomato.live` / `tomato-demo-2026`) for dashboard chat |
+| `GET /api/orders` | Bearer JWT | Lists up to 25 recent role-scoped orders (newest first) |
 | `POST /api/orders` | `customer`, `admin` | Idempotent order creation (`Idempotency-Key`) |
 | `GET /api/orders/{id}` | Owner / assigned / `admin` | Order details, status, total, timestamps |
 | `POST /api/orders/{id}/status` | `restaurant`, `rider`, `admin` | Guarded state transitions |
@@ -179,7 +184,7 @@ curl -sS -X POST "$BASE/api/support/ask" \
 | `GET /api/riders/{id}/offers` | `rider` (self), `admin` | Active non-expired dispatch offers |
 | `POST /api/riders/{id}/offers/{offer_id}/accept` | `rider` (self), `admin` | Lock-ordered atomic offer acceptance |
 | `POST /api/payments/webhook` | HMAC (`X-Signature`) | Raw-body verified & deduplicated payment webhook |
-| `POST /api/support/ask` | Owner / assigned / `admin` | Grounded Meta Muse Ember 1.1 tool-calling Q&A + `delay_reason` |
+| `POST /api/support/ask` | Owner / assigned / `admin` | Grounded Meta Muse Ember 1.1 tool-calling Q&A + `delay_reason` (`400 OFF_TOPIC_QUESTION` on off-topic/injection) |
 | `GET /api/dispatch/surge` | Public | Live demand/supply ratio & surge state |
 | `POST /api/eval/actors` | `ENABLE_EVAL_HOOKS` | Seeds actors + JWTs near `{lat, lng}` |
 

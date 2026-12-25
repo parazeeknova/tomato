@@ -235,6 +235,7 @@ pub fn is_allowed_path(path: &str) -> bool {
             | "/static/dashboard.js"
             | "/static/htmx.js"
             | "/api/auth/me"
+            | "/api/auth/login"
             | "/api/eval/actors"
             | "/api/orders"
             | "/api/payments/webhook"
@@ -403,6 +404,7 @@ mod tests {
             "/static/dashboard.js",
             "/static/htmx.js",
             "/api/auth/me",
+            "/api/auth/login",
             "/api/eval/actors",
             "/api/orders",
             "/api/orders/123/status",

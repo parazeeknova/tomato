@@ -8,7 +8,10 @@ use testcontainers::core::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::redis::Redis;
-use tomato::config::{AppConfig, DEFAULT_LLM_MODEL, DEFAULT_PAYMENT_WEBHOOK_SECRET, LogFormat};
+use tomato::config::{
+    AppConfig, DEFAULT_DEMO_LOGIN_EMAIL, DEFAULT_DEMO_LOGIN_PASSWORD, DEFAULT_LLM_MODEL,
+    DEFAULT_PAYMENT_WEBHOOK_SECRET, LogFormat,
+};
 use tomato::{AppState, build_router};
 
 /// PostgreSQL image tag used by both dev compose and Testcontainers.
@@ -88,6 +91,9 @@ impl TestContext {
             jwt_secret: "test_jwt_secret_min_32_bytes_tomato_live".to_owned(),
             payment_webhook_secret: DEFAULT_PAYMENT_WEBHOOK_SECRET.to_owned(),
             enable_eval_hooks,
+            demo_login_enabled: enable_eval_hooks,
+            demo_login_email: DEFAULT_DEMO_LOGIN_EMAIL.to_owned(),
+            demo_login_password: DEFAULT_DEMO_LOGIN_PASSWORD.to_owned(),
             offer_timeout_ms: 1_000,
             rider_offline_ms: 2_000,
             llm_api_key: None,

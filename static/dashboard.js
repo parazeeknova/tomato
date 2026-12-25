@@ -77,15 +77,7 @@
     const baseline = padTop + innerH;
     const areaD = `${lineD} L${last[0].toFixed(1)},${baseline} L${first[0].toFixed(1)},${baseline} Z`;
 
-    // Soft translucent area under line
-    svg.appendChild(
-      el("path", {
-        d: areaD,
-        fill: palette.main,
-        opacity: "0.18",
-      })
-    );
-    // Subtle 3D hard drop shadow beneath the line
+    svg.appendChild(el("path", { d: areaD, fill: palette.main, opacity: "0.18" }));
     const shadowD = pts
       .map(([x, y], i) => `${i === 0 ? "M" : "L"}${(x + 2).toFixed(1)},${(y + 3).toFixed(1)}`)
       .join(" ");
@@ -100,7 +92,6 @@
         opacity: "0.55",
       })
     );
-    // Crisp foreground line
     svg.appendChild(
       el("path", {
         d: lineD,
@@ -111,7 +102,6 @@
         "stroke-linecap": "round",
       })
     );
-    // Square pixel endpoint marker
     svg.appendChild(
       el("rect", {
         x: (last[0] - 3.5).toFixed(1),
@@ -154,27 +144,29 @@
     );
   }
 
-  const CHAT_KEY = "tomato_support_chat_v1";
-  const DEMO_COOLDOWN_MS = 30_000;
+  const CHAT_KEY = "tomato_support_chat_v2";
+  const NEW_ORDER_COOLDOWN_MS = 30_000;
 
   function loadChatState() {
     try {
       const raw = localStorage.getItem(CHAT_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
+        const p = JSON.parse(raw);
+        if (p && typeof p === "object") {
           return {
-            orderId: typeof parsed.orderId === "string" ? parsed.orderId : "",
-            token: typeof parsed.token === "string" ? parsed.token : "",
-            lastSeedAt: typeof parsed.lastSeedAt === "number" ? parsed.lastSeedAt : 0,
-            messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
+            token: typeof p.token === "string" ? p.token : "",
+            email: typeof p.email === "string" ? p.email : "",
+            restaurantId: typeof p.restaurantId === "string" ? p.restaurantId : "",
+            orderId: typeof p.orderId === "string" ? p.orderId : "",
+            lastOrderAt: typeof p.lastOrderAt === "number" ? p.lastOrderAt : 0,
+            messages: Array.isArray(p.messages) ? p.messages.slice(-40) : [],
           };
         }
       }
     } catch (_err) {
-      // Ignore storage errors (private mode / quota).
+      // Ignore storage errors.
     }
-    return { orderId: "", token: "", lastSeedAt: 0, messages: [] };
+    return { token: "", email: "", restaurantId: "", orderId: "", lastOrderAt: 0, messages: [] };
   }
 
   function saveChatState(state) {
@@ -182,9 +174,11 @@
       localStorage.setItem(
         CHAT_KEY,
         JSON.stringify({
-          orderId: state.orderId,
           token: state.token,
-          lastSeedAt: state.lastSeedAt,
+          email: state.email,
+          restaurantId: state.restaurantId,
+          orderId: state.orderId,
+          lastOrderAt: state.lastOrderAt,
           messages: state.messages.slice(-40),
         })
       );
@@ -194,30 +188,46 @@
   }
 
   function initSupportChat() {
-    const messagesEl = document.getElementById("chat-messages");
+    const loginView = document.getElementById("chat-login-view");
+    const appView = document.getElementById("chat-app-view");
+    const loginForm = document.getElementById("chat-login-form");
+    const loginEmail = document.getElementById("login-email");
+    const loginPassword = document.getElementById("login-password");
+    const loginSubmit = document.getElementById("login-submit");
+    const loginError = document.getElementById("login-error");
+    const clearBtn = document.getElementById("chat-clear");
+    const logoutBtn = document.getElementById("chat-logout");
+    const orderSelect = document.getElementById("chat-order-select");
+    const refreshBtn = document.getElementById("chat-refresh");
+    const newOrderBtn = document.getElementById("chat-new-order");
     const metaEl = document.getElementById("chat-meta");
-    const credsEl = document.getElementById("chat-creds");
-    const orderInput = document.getElementById("chat-order-id");
-    const tokenInput = document.getElementById("chat-token");
+    const messagesEl = document.getElementById("chat-messages");
     const qInput = document.getElementById("chat-question");
     const form = document.getElementById("chat-form");
+    const tryBtn = document.getElementById("chat-try");
     const sendBtn = document.getElementById("chat-send");
-    const seedBtn = document.getElementById("chat-seed");
-    const credsBtn = document.getElementById("chat-creds-toggle");
-    const clearBtn = document.getElementById("chat-clear");
-    if (!messagesEl || !form || !qInput || !orderInput || !tokenInput) return;
+    if (!loginView || !appView || !loginForm || !messagesEl || !form || !orderSelect) return;
 
     const state = loadChatState();
-    orderInput.value = state.orderId;
-    tokenInput.value = state.token;
+    let newOrderInFlight = false;
+    let cooldownTimer = null;
 
-    function renderMeta() {
-      if (!metaEl) return;
-      metaEl.textContent = "";
-      if (state.orderId && state.token) {
-        metaEl.textContent = `Order: ${state.orderId} (saved locally in browser)`;
-      } else {
-        metaEl.textContent = "No order selected — click Demo Order or open Auth.";
+    function showLoginError(msg) {
+      if (!loginError) return;
+      loginError.textContent = msg;
+      loginError.hidden = !msg;
+    }
+
+    function updateAuthUI() {
+      const authed = Boolean(state.token);
+      loginView.hidden = authed;
+      appView.hidden = !authed;
+      if (clearBtn) clearBtn.hidden = !authed;
+      if (logoutBtn) logoutBtn.hidden = !authed;
+      if (metaEl) {
+        metaEl.textContent = authed
+          ? `${state.email || "authenticated"} · local history only`
+          : "Sign in to load your orders.";
       }
     }
 
@@ -226,7 +236,7 @@
       if (state.messages.length === 0) {
         const empty = document.createElement("div");
         empty.className = "empty";
-        empty.textContent = "Ask about an order via POST /api/support/ask. History stays in your browser only.";
+        empty.textContent = "Select an order and ask about its status, payment, rider, ETA, or delays.";
         messagesEl.appendChild(empty);
         return;
       }
@@ -262,7 +272,6 @@
         const body = document.createElement("div");
         body.className = "chat-msg-body";
         body.textContent = m.text;
-
         card.appendChild(hdr);
         card.appendChild(body);
 
@@ -290,22 +299,137 @@
       renderMessages();
     }
 
-    orderInput.addEventListener("input", () => {
-      state.orderId = orderInput.value.trim();
+    function updateNewOrderButton() {
+      if (!newOrderBtn) return;
+      const remainingMs = state.lastOrderAt + NEW_ORDER_COOLDOWN_MS - Date.now();
+      if (newOrderInFlight) {
+        newOrderBtn.disabled = true;
+        newOrderBtn.textContent = "Creating...";
+        return;
+      }
+      if (remainingMs > 0) {
+        newOrderBtn.disabled = true;
+        newOrderBtn.textContent = `Wait ${Math.ceil(remainingMs / 1000)}s`;
+        if (!cooldownTimer) {
+          cooldownTimer = window.setInterval(() => {
+            const left = state.lastOrderAt + NEW_ORDER_COOLDOWN_MS - Date.now();
+            if (left <= 0) {
+              window.clearInterval(cooldownTimer);
+              cooldownTimer = null;
+              updateNewOrderButton();
+            } else {
+              newOrderBtn.textContent = `Wait ${Math.ceil(left / 1000)}s`;
+            }
+          }, 500);
+        }
+        return;
+      }
+      newOrderBtn.disabled = false;
+      newOrderBtn.textContent = "New Order";
+    }
+
+    function forceLogout(reason) {
+      state.token = "";
+      state.email = "";
+      state.orderId = "";
+      state.restaurantId = "";
+      state.messages = [];
       saveChatState(state);
-      renderMeta();
-    });
-    tokenInput.addEventListener("input", () => {
-      state.token = tokenInput.value.trim();
+      updateAuthUI();
+      renderMessages();
+      showLoginError(reason || "");
+    }
+
+    async function loadOrders() {
+      if (!state.token) return;
+      try {
+        const res = await fetch("/api/orders", {
+          headers: { Authorization: `Bearer ${state.token}` },
+        });
+        if (res.status === 401) {
+          forceLogout("Session expired — please sign in again.");
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        const orders = Array.isArray(data.orders) ? data.orders : [];
+        while (orderSelect.firstChild) orderSelect.removeChild(orderSelect.firstChild);
+
+        if (orders.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No orders yet — click New Order";
+          orderSelect.appendChild(opt);
+          state.orderId = "";
+          saveChatState(state);
+          return;
+        }
+
+        let found = false;
+        for (const o of orders) {
+          const opt = document.createElement("option");
+          opt.value = o.id;
+          const shortId = String(o.id).slice(0, 8);
+          opt.textContent = `${shortId} · ${o.status} · ${o.payment_status} · ₹${Number(o.total).toFixed(0)}`;
+          if (o.id === state.orderId) {
+            opt.selected = true;
+            found = true;
+          }
+          orderSelect.appendChild(opt);
+        }
+        if (!found) {
+          state.orderId = orders[0].id;
+          orderSelect.value = state.orderId;
+          saveChatState(state);
+        }
+      } catch (_err) {
+        // Ignore transient network errors.
+      }
+    }
+
+    orderSelect.addEventListener("change", () => {
+      state.orderId = orderSelect.value;
       saveChatState(state);
-      renderMeta();
     });
 
-    if (credsBtn && credsEl) {
-      credsBtn.addEventListener("click", () => {
-        credsEl.hidden = !credsEl.hidden;
-        credsBtn.classList.toggle("active", !credsEl.hidden);
-      });
+    loginForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      showLoginError("");
+      const email = loginEmail.value.trim();
+      const password = loginPassword.value;
+      if (loginSubmit) loginSubmit.disabled = true;
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg =
+            data && data.error && data.error.message
+              ? data.error.message
+              : `Sign in failed (${res.status})`;
+          showLoginError(msg);
+          return;
+        }
+        state.token = data.token;
+        state.email = data.email;
+        state.restaurantId = data.demo_restaurant_id || "";
+        state.orderId = data.default_order_id || "";
+        saveChatState(state);
+        updateAuthUI();
+        renderMessages();
+        await loadOrders();
+      } catch (err) {
+        showLoginError(`Network error: ${err}`);
+      } finally {
+        if (loginSubmit) loginSubmit.disabled = false;
+      }
+    });
+
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", () => forceLogout(""));
     }
 
     if (clearBtn) {
@@ -316,137 +440,89 @@
       });
     }
 
-    if (seedBtn) {
-      let seedInFlight = false;
-      let cooldownTimer = null;
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        void loadOrders();
+      });
+    }
 
-      function updateSeedButton() {
-        const remainingMs = state.lastSeedAt + DEMO_COOLDOWN_MS - Date.now();
-        if (seedInFlight) {
-          seedBtn.disabled = true;
-          seedBtn.textContent = "Seeding...";
+    if (newOrderBtn) {
+      updateNewOrderButton();
+      newOrderBtn.addEventListener("click", async () => {
+        if (newOrderInFlight || !state.token) return;
+        const left = state.lastOrderAt + NEW_ORDER_COOLDOWN_MS - Date.now();
+        if (left > 0) {
+          updateNewOrderButton();
           return;
         }
-        if (remainingMs > 0) {
-          const secs = Math.ceil(remainingMs / 1000);
-          seedBtn.disabled = true;
-          seedBtn.textContent = `Wait ${secs}s`;
-          if (!cooldownTimer) {
-            cooldownTimer = window.setInterval(() => {
-              const left = state.lastSeedAt + DEMO_COOLDOWN_MS - Date.now();
-              if (left <= 0) {
-                window.clearInterval(cooldownTimer);
-                cooldownTimer = null;
-                updateSeedButton();
-              } else {
-                seedBtn.textContent = `Wait ${Math.ceil(left / 1000)}s`;
-              }
-            }, 500);
-          }
+        if (!state.restaurantId) {
+          pushMessage({ role: "err", text: "No demo restaurant configured — please log out and sign in again." });
           return;
         }
-        seedBtn.disabled = false;
-        seedBtn.textContent = state.orderId ? "New Demo" : "Demo Order";
-      }
-
-      updateSeedButton();
-
-      seedBtn.addEventListener("click", async () => {
-        if (seedInFlight) return;
-        const remainingMs = state.lastSeedAt + DEMO_COOLDOWN_MS - Date.now();
-        if (remainingMs > 0) {
-          updateSeedButton();
-          return;
-        }
-        seedInFlight = true;
-        state.lastSeedAt = Date.now();
+        newOrderInFlight = true;
+        state.lastOrderAt = Date.now();
         saveChatState(state);
-        updateSeedButton();
+        updateNewOrderButton();
         try {
-          const actorsRes = await fetch("/api/eval/actors", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              riders: 1,
-              restaurants: 1,
-              customers: 1,
-              near: { lat: 12.9716, lng: 77.5946 },
-              rider_capacity: 2,
-            }),
-          });
-          if (!actorsRes.ok) {
-            const errTxt = await actorsRes.text();
-            pushMessage({
-              role: "err",
-              text: actorsRes.status === 404
-                ? "Eval hooks disabled — paste an Order ID and JWT under Auth."
-                : `Demo seed failed (${actorsRes.status}): ${errTxt}`,
-            });
-            return;
-          }
-          const actors = await actorsRes.json();
-          const cust = actors.customers[0];
-          const rest = actors.restaurants[0];
           const idemKey =
             typeof crypto !== "undefined" && crypto.randomUUID
               ? crypto.randomUUID()
-              : `demo-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-          const orderRes = await fetch("/api/orders", {
+              : `ui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+          const res = await fetch("/api/orders", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${cust.token}`,
+              Authorization: `Bearer ${state.token}`,
               "Idempotency-Key": idemKey,
             },
             body: JSON.stringify({
-              restaurant_id: rest.id,
+              restaurant_id: state.restaurantId,
               items: [{ name: "Margherita Pizza", qty: 1, price: 299.0 }],
               dropoff: { lat: 12.978, lng: 77.602 },
             }),
           });
-          if (!orderRes.ok) {
+          if (res.status === 401) {
+            forceLogout("Session expired — please sign in again.");
+            return;
+          }
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
             pushMessage({
               role: "err",
-              text: `Order creation failed (${orderRes.status}): ${await orderRes.text()}`,
+              text: (errData.error && errData.error.message) || `Order failed (${res.status})`,
             });
             return;
           }
-          const order = await orderRes.json();
+          const order = await res.json();
           state.orderId = order.id;
-          state.token = cust.token;
-          orderInput.value = order.id;
-          tokenInput.value = cust.token;
           saveChatState(state);
-          renderMeta();
+          await loadOrders();
           pushMessage({
             role: "bot",
             status: order.status,
-            text: `Seeded demo order ${order.id} (total ${order.total}). Try asking "Where is my order?" or "Why is it late?".`,
+            text: `Created order ${order.id} (total ₹${order.total}). Click Try or ask about it.`,
           });
         } catch (err) {
           pushMessage({ role: "err", text: `Network error: ${err}` });
         } finally {
-          seedInFlight = false;
-          updateSeedButton();
+          newOrderInFlight = false;
+          updateNewOrderButton();
         }
       });
     }
 
     async function askQuestion(question) {
       const q = question.trim();
-      if (!q) return;
-      if (!state.orderId || !state.token) {
-        if (credsEl) credsEl.hidden = false;
-        pushMessage({
-          role: "err",
-          text: "Click Demo Order or enter an Order UUID and Bearer JWT under Auth first.",
-        });
+      if (!q || !state.token) return;
+      if (!state.orderId) {
+        pushMessage({ role: "err", text: "Select an order from the dropdown or click New Order." });
         return;
       }
 
       pushMessage({ role: "user", text: q });
-      qInput.value = "";
+      if (qInput) qInput.value = "";
       if (sendBtn) sendBtn.disabled = true;
+      if (tryBtn) tryBtn.disabled = true;
 
       try {
         const res = await fetch("/api/support/ask", {
@@ -457,6 +533,10 @@
           },
           body: JSON.stringify({ order_id: state.orderId, question: q }),
         });
+        if (res.status === 401) {
+          forceLogout("Session expired — please sign in again.");
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           const msg =
@@ -478,13 +558,21 @@
         pushMessage({ role: "err", text: `Network error: ${err}` });
       } finally {
         if (sendBtn) sendBtn.disabled = false;
+        if (tryBtn) tryBtn.disabled = false;
       }
     }
 
     form.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      void askQuestion(qInput.value);
+      void askQuestion(qInput ? qInput.value : "");
     });
+
+    if (tryBtn) {
+      tryBtn.addEventListener("click", () => {
+        const id = state.orderId || "my current order";
+        void askQuestion(`Tell me about order ${id} — where is it, what is its status, and is it late?`);
+      });
+    }
 
     document.querySelectorAll("[data-prompt]").forEach((chip) => {
       chip.addEventListener("click", () => {
@@ -492,8 +580,11 @@
       });
     });
 
-    renderMeta();
+    updateAuthUI();
     renderMessages();
+    if (state.token) {
+      void loadOrders();
+    }
   }
 
   function init() {

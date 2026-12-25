@@ -9,6 +9,12 @@ pub const DEFAULT_PAYMENT_WEBHOOK_SECRET: &str = "whsec_aiopen_r2_test";
 /// Default AI support model (Meta Muse Ember 1.1).
 pub const DEFAULT_LLM_MODEL: &str = "muse-ember-1.1";
 
+/// Default demo customer email shown on the dashboard chat login form.
+pub const DEFAULT_DEMO_LOGIN_EMAIL: &str = "demo@tomato.live";
+
+/// Default demo customer password shown on the dashboard chat login form.
+pub const DEFAULT_DEMO_LOGIN_PASSWORD: &str = "tomato-demo-2026";
+
 /// Default OpenTelemetry service name.
 pub const DEFAULT_OTEL_SERVICE_NAME: &str = "tomato-live";
 
@@ -55,6 +61,12 @@ pub struct AppConfig {
     pub payment_webhook_secret: String,
     /// Exposes `POST /api/eval/actors` when `true`.
     pub enable_eval_hooks: bool,
+    /// Exposes `POST /api/auth/login` demo customer sign-in for the dashboard chat when `true`.
+    pub demo_login_enabled: bool,
+    /// Demo customer login email.
+    pub demo_login_email: String,
+    /// Demo customer login password.
+    pub demo_login_password: String,
     /// Dispatch offer acceptance window in milliseconds.
     pub offer_timeout_ms: u64,
     /// Silence threshold before a rider is marked offline in milliseconds.
@@ -194,6 +206,9 @@ impl AppConfig {
 
         let default_metrics_interval = u64::from(app_env.eq_ignore_ascii_case("development")) * 30;
 
+        let enable_eval_hooks = parse_bool("ENABLE_EVAL_HOOKS", false)?;
+        let demo_login_enabled = parse_bool("DEMO_LOGIN_ENABLED", enable_eval_hooks)?;
+
         Ok(Self {
             database_url: required("DATABASE_URL")?,
             redis_url: required("REDIS_URL")?,
@@ -201,7 +216,14 @@ impl AppConfig {
             payment_webhook_secret: get("PAYMENT_WEBHOOK_SECRET")
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_PAYMENT_WEBHOOK_SECRET.to_owned()),
-            enable_eval_hooks: parse_bool("ENABLE_EVAL_HOOKS", false)?,
+            enable_eval_hooks,
+            demo_login_enabled,
+            demo_login_email: get("DEMO_LOGIN_EMAIL")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_DEMO_LOGIN_EMAIL.to_owned()),
+            demo_login_password: get("DEMO_LOGIN_PASSWORD")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_DEMO_LOGIN_PASSWORD.to_owned()),
             offer_timeout_ms: parse_u64("OFFER_TIMEOUT_MS", 30_000)?,
             rider_offline_ms: parse_u64("RIDER_OFFLINE_MS", 60_000)?,
             llm_api_key: get("LLM_API_KEY").filter(|v| !v.trim().is_empty()),

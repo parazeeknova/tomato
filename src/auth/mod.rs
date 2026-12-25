@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use axum::Json;
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -402,9 +402,162 @@ async fn me(user: AuthUser) -> Json<MeResponse> {
     })
 }
 
+/// Fixed UUIDs for the idempotent dashboard demo customer & restaurant.
+const DEMO_CUSTOMER_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_d001);
+const DEMO_RESTAURANT_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_d002);
+const DEMO_ORDER_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_d003);
+
+/// Request body for `POST /api/auth/login`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct LoginRequest {
+    /// Account email address.
+    pub email: String,
+    /// Account password.
+    pub password: String,
+}
+
+/// Response body for `POST /api/auth/login`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LoginResponse {
+    /// Authenticated actor UUID.
+    pub id: Uuid,
+    /// Assigned role (always `customer` for demo login).
+    pub role: Role,
+    /// Logged-in email address.
+    pub email: String,
+    /// Signed HS256 bearer JWT.
+    pub token: String,
+    /// Demo restaurant UUID available for creating sample orders from the dashboard.
+    pub demo_restaurant_id: Uuid,
+    /// Default order UUID belonging to this demo account.
+    pub default_order_id: Option<Uuid>,
+}
+
+/// Authenticates the demo customer account for the dashboard AI support chat.
+///
+/// Always uses constant-time comparison and only issues a least-privilege `customer` JWT.
+/// Returns `404 NOT_FOUND` when `DEMO_LOGIN_ENABLED=false`.
+#[utoipa::path(
+    post,
+    path = "/api/auth/login",
+    tag = "auth",
+    request_body = LoginRequest,
+    responses(
+        (status = 200, description = "Authenticated demo customer session", body = LoginResponse),
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorEnvelope),
+        (status = 404, description = "Demo login disabled", body = crate::error::ErrorEnvelope)
+    )
+)]
+async fn login(
+    State(state): State<AppState>,
+    crate::error::AppJson(req): crate::error::AppJson<LoginRequest>,
+) -> Result<Json<LoginResponse>, AppError> {
+    use subtle::ConstantTimeEq;
+
+    if !state.config.demo_login_enabled {
+        return Err(AppError::not_found("Demo login is disabled"));
+    }
+
+    let email_ok: bool = req
+        .email
+        .trim()
+        .to_ascii_lowercase()
+        .as_bytes()
+        .ct_eq(
+            state
+                .config
+                .demo_login_email
+                .to_ascii_lowercase()
+                .as_bytes(),
+        )
+        .into();
+    let pass_ok: bool = req
+        .password
+        .as_bytes()
+        .ct_eq(state.config.demo_login_password.as_bytes())
+        .into();
+
+    if !(email_ok && pass_ok) {
+        return Err(AppError::unauthorized(
+            "INVALID_CREDENTIALS",
+            "Invalid email or password",
+        ));
+    }
+
+    // Idempotently ensure the demo customer, restaurant, and one initial sample order exist.
+    sqlx::query(
+        "INSERT INTO users (id, role, name) VALUES ($1, 'customer', 'Demo Customer') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(DEMO_CUSTOMER_ID)
+    .execute(&state.db)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO users (id, role, name) VALUES ($1, 'restaurant', 'Tomato Demo Kitchen') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(DEMO_RESTAURANT_ID)
+    .execute(&state.db)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO restaurants (id, lat, lng) VALUES ($1, 12.9716, 77.5946) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(DEMO_RESTAURANT_ID)
+    .execute(&state.db)
+    .await?;
+
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1")
+            .bind(DEMO_CUSTOMER_ID)
+            .fetch_one(&state.db)
+            .await?;
+
+    if existing_count == 0 {
+        let items = serde_json::json!([
+            { "name": "Margherita Pizza", "qty": 1, "price": 299.0 }
+        ]);
+        sqlx::query(
+            "INSERT INTO orders \
+             (id, customer_id, restaurant_id, status, payment_status, total, items, \
+              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng) \
+             VALUES ($1, $2, $3, 'PLACED', 'PENDING', 299.0, $4, \
+                     12.9716, 77.5946, 12.9780, 77.6020) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(DEMO_ORDER_ID)
+        .bind(DEMO_CUSTOMER_ID)
+        .bind(DEMO_RESTAURANT_ID)
+        .bind(items)
+        .execute(&state.db)
+        .await?;
+    }
+
+    let default_order_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM orders WHERE customer_id = $1 ORDER BY placed_at DESC LIMIT 1",
+    )
+    .bind(DEMO_CUSTOMER_ID)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let token = issue_token(DEMO_CUSTOMER_ID, Role::Customer, &state.config.jwt_secret)?;
+    Ok(Json(LoginResponse {
+        id: DEMO_CUSTOMER_ID,
+        role: Role::Customer,
+        email: state.config.demo_login_email.clone(),
+        token,
+        demo_restaurant_id: DEMO_RESTAURANT_ID,
+        default_order_id,
+    }))
+}
+
 /// Registers auth routes onto an [`OpenApiRouter`].
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(me))
+    OpenApiRouter::new()
+        .routes(routes!(me))
+        .routes(routes!(login))
 }
 
 #[cfg(test)]
