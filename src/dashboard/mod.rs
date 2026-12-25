@@ -97,11 +97,26 @@ struct LogsPartialTemplate {
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate {
-    version: &'static str,
-    app_env: String,
-    llm_model: String,
+    css_ver: &'static str,
+    js_ver: &'static str,
     stats_html: String,
     logs_html: String,
+}
+
+fn asset_hash(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(content.as_bytes());
+    hex::encode(digest.get(..4).unwrap_or(&digest))
+}
+
+fn css_ver() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| asset_hash(CSS_ASSET))
+}
+
+fn js_ver() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| asset_hash(JS_ASSET))
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,27 +348,26 @@ fn static_response(content_type: &'static str, body: &'static str) -> Response {
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
         ],
         body,
     )
         .into_response()
 }
 
-async fn dashboard_page(State(state): State<AppState>) -> Result<Response, AppError> {
+async fn dashboard_page(State(_state): State<AppState>) -> Result<Response, AppError> {
     let stats_html = build_stats_template()
         .render()
         .map_err(AppError::internal)?;
     let logs_html = LogsPartialTemplate {
-        logs: telemetry::recent_logs(None, 80),
+        logs: telemetry::recent_logs(None, 60),
     }
     .render()
     .map_err(AppError::internal)?;
 
     let page = DashboardTemplate {
-        version: env!("CARGO_PKG_VERSION"),
-        app_env: state.config.app_env.clone(),
-        llm_model: state.config.llm_model.clone(),
+        css_ver: css_ver(),
+        js_ver: js_ver(),
         stats_html,
         logs_html,
     }
@@ -371,7 +385,7 @@ async fn dashboard_stats() -> Result<Response, AppError> {
 }
 
 async fn dashboard_logs(Query(query): Query<LogsQuery>) -> Result<Response, AppError> {
-    let logs = telemetry::recent_logs(query.level.as_deref(), 80);
+    let logs = telemetry::recent_logs(query.level.as_deref(), 60);
     let html = LogsPartialTemplate { logs }
         .render()
         .map_err(AppError::internal)?;
@@ -398,6 +412,7 @@ async fn htmx_asset() -> Response {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(dashboard_page))
+        .route("/favicon.svg", get(favicon))
         .route("/favicon.ico", get(favicon))
         .route("/dashboard/stats", get(dashboard_stats))
         .route("/dashboard/logs", get(dashboard_logs))
@@ -436,9 +451,8 @@ mod tests {
         assert!(logs_html.contains("&#60;script&#62;") || logs_html.contains("&lt;script&gt;"));
 
         let page = DashboardTemplate {
-            version: "0.3.4",
-            app_env: "test".to_owned(),
-            llm_model: "muse-ember-1.1".to_owned(),
+            css_ver: "test",
+            js_ver: "test",
             stats_html,
             logs_html,
         }

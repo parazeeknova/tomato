@@ -228,6 +228,7 @@ pub fn is_allowed_path(path: &str) -> bool {
             | "/docs"
             | "/openapi.json"
             | "/favicon.ico"
+            | "/favicon.svg"
             | "/dashboard/stats"
             | "/dashboard/logs"
             | "/static/dashboard.css"

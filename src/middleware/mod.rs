@@ -64,6 +64,7 @@ pub fn is_exempt_path(path: &str) -> bool {
     matches!(
         path,
         "/" | "/favicon.ico"
+            | "/favicon.svg"
             | "/api/eval/actors"
             | "/api/payments/webhook"
             | "/health"
