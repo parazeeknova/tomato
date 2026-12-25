@@ -747,7 +747,7 @@ pub async fn dispatch_order(
     }
 
     let Some(rider_id) = chosen else {
-        tracing::debug!(order_id = %order_id, surge_active = surge.active, "no eligible online rider found for order");
+        tracing::trace!(order_id = %order_id, surge_active = surge.active, "no eligible online rider found for order");
         return Ok(None);
     };
 

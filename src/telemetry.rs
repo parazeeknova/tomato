@@ -119,8 +119,8 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for RingBufferLayer {
             tracing::Level::ERROR => "ERROR",
             tracing::Level::WARN => "WARN",
             tracing::Level::INFO => "INFO",
-            tracing::Level::DEBUG => "DEBUG",
-            tracing::Level::TRACE => "TRACE",
+            // Keep the 200-entry dashboard ring focused on actionable operational events.
+            tracing::Level::DEBUG | tracing::Level::TRACE => return,
         };
         let mut visitor = LogFieldVisitor::default();
         event.record(&mut visitor);
@@ -407,7 +407,12 @@ pub async fn track_http_metrics(req: Request, next: Next) -> Response {
     // Avoid spamming INFO access logs on high-frequency probe/scrape/dashboard poll endpoints.
     let is_quiet_probe = (matches!(
         log_path.as_str(),
-        "/metrics" | "/health" | "/favicon.ico" | "/dashboard/stats" | "/dashboard/logs"
+        "/metrics"
+            | "/health"
+            | "/favicon.ico"
+            | "/favicon.svg"
+            | "/dashboard/stats"
+            | "/dashboard/logs"
     ) || log_path.starts_with("/static/"))
         && status < 400;
     if !is_quiet_probe {
