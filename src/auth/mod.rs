@@ -73,7 +73,7 @@ impl FromStr for Role {
     }
 }
 
-/// HS256 JWT claims mandated by `docs/context.md`.
+/// HS256 JWT claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
     /// Actor UUID (`users.id`).

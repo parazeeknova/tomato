@@ -80,9 +80,12 @@ audit:
 machete:
     cargo machete
 
-# Start Postgres 19 + Redis 8.6 dev containers
+# Alias for `just run`
+alias dev := run
+
+# Start Postgres 19 + Redis 8.6 dev containers and wait until healthy
 dev_up:
-    docker compose up -d postgres redis
+    docker compose up -d --wait postgres redis
 
 # Start full local stack (Postgres 19 + Redis 8.6 + API)
 dev_stack:
@@ -104,9 +107,40 @@ migrate:
 sqlx_prepare:
     @{{load_env}}; cargo sqlx prepare --workspace
 
-# Run the API server locally with layered .env.development + .env
+# Auto-start local Postgres 19 + Redis 8.6 if needed, run embedded migrations, and start the API server
 run:
-    @{{load_env}}; cargo run --bin tomato_server
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{load_env}}
+
+    port_open() {
+        (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1
+    }
+
+    is_local_url() {
+        [[ "$1" =~ (@|://)(127\.0\.0\.1|localhost)([:/]|$) ]]
+    }
+
+    app_port="${PORT:-8080}"
+    if port_open "$app_port"; then
+        echo "error: port ${app_port} is already in use (stop the running tomato_server or run 'just dev_down' first)" >&2
+        exit 1
+    fi
+
+    missing_services=()
+    if is_local_url "${DATABASE_URL:-}" && ! port_open "${POSTGRES_PORT:-5432}"; then
+        missing_services+=("postgres")
+    fi
+    if is_local_url "${REDIS_URL:-}" && ! port_open "${REDIS_PORT:-6379}"; then
+        missing_services+=("redis")
+    fi
+
+    if (( ${#missing_services[@]} > 0 )); then
+        echo "starting local dependencies: ${missing_services[*]}"
+        docker compose up -d --wait "${missing_services[@]}"
+    fi
+
+    exec cargo run --bin tomato_server
 
 # Build cross-platform release artifacts via cargo-forge
 forge_build:
