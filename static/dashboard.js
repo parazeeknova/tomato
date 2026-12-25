@@ -155,6 +155,7 @@
   }
 
   const CHAT_KEY = "tomato_support_chat_v1";
+  const DEMO_COOLDOWN_MS = 30_000;
 
   function loadChatState() {
     try {
@@ -165,6 +166,7 @@
           return {
             orderId: typeof parsed.orderId === "string" ? parsed.orderId : "",
             token: typeof parsed.token === "string" ? parsed.token : "",
+            lastSeedAt: typeof parsed.lastSeedAt === "number" ? parsed.lastSeedAt : 0,
             messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-40) : [],
           };
         }
@@ -172,7 +174,7 @@
     } catch (_err) {
       // Ignore storage errors (private mode / quota).
     }
-    return { orderId: "", token: "", messages: [] };
+    return { orderId: "", token: "", lastSeedAt: 0, messages: [] };
   }
 
   function saveChatState(state) {
@@ -182,6 +184,7 @@
         JSON.stringify({
           orderId: state.orderId,
           token: state.token,
+          lastSeedAt: state.lastSeedAt,
           messages: state.messages.slice(-40),
         })
       );
@@ -314,10 +317,51 @@
     }
 
     if (seedBtn) {
+      let seedInFlight = false;
+      let cooldownTimer = null;
+
+      function updateSeedButton() {
+        const remainingMs = state.lastSeedAt + DEMO_COOLDOWN_MS - Date.now();
+        if (seedInFlight) {
+          seedBtn.disabled = true;
+          seedBtn.textContent = "Seeding...";
+          return;
+        }
+        if (remainingMs > 0) {
+          const secs = Math.ceil(remainingMs / 1000);
+          seedBtn.disabled = true;
+          seedBtn.textContent = `Wait ${secs}s`;
+          if (!cooldownTimer) {
+            cooldownTimer = window.setInterval(() => {
+              const left = state.lastSeedAt + DEMO_COOLDOWN_MS - Date.now();
+              if (left <= 0) {
+                window.clearInterval(cooldownTimer);
+                cooldownTimer = null;
+                updateSeedButton();
+              } else {
+                seedBtn.textContent = `Wait ${Math.ceil(left / 1000)}s`;
+              }
+            }, 500);
+          }
+          return;
+        }
+        seedBtn.disabled = false;
+        seedBtn.textContent = state.orderId ? "New Demo" : "Demo Order";
+      }
+
+      updateSeedButton();
+
       seedBtn.addEventListener("click", async () => {
-        seedBtn.disabled = true;
-        const orig = seedBtn.textContent;
-        seedBtn.textContent = "Seeding...";
+        if (seedInFlight) return;
+        const remainingMs = state.lastSeedAt + DEMO_COOLDOWN_MS - Date.now();
+        if (remainingMs > 0) {
+          updateSeedButton();
+          return;
+        }
+        seedInFlight = true;
+        state.lastSeedAt = Date.now();
+        saveChatState(state);
+        updateSeedButton();
         try {
           const actorsRes = await fetch("/api/eval/actors", {
             method: "POST",
@@ -382,8 +426,8 @@
         } catch (err) {
           pushMessage({ role: "err", text: `Network error: ${err}` });
         } finally {
-          seedBtn.disabled = false;
-          seedBtn.textContent = orig;
+          seedInFlight = false;
+          updateSeedButton();
         }
       });
     }
