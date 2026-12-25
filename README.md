@@ -22,7 +22,7 @@
 
 ---
 
-## Live Deployment
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Live Deployment
 
 Public deployment hosted on Dokploy (pulling `ghcr.io/parazeeknova/tomato:latest`) behind Cloudflare HTTPS. Works directly in an incognito window with no login required for public endpoints.
 
@@ -39,7 +39,7 @@ Public deployment hosted on Dokploy (pulling `ghcr.io/parazeeknova/tomato:latest
 
 ---
 
-## Feature Status
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Feature Status
 
 | ID | Requirement | Status | Implementation |
 |---|---|---|---|
@@ -57,9 +57,9 @@ Public deployment hosted on Dokploy (pulling `ghcr.io/parazeeknova/tomato:latest
 
 ---
 
-## Setup & Local Run
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Setup & Local Run
 
-### 1. Clone & Optional Tooling
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 1. Clone & Optional Tooling
 ```bash
 git clone https://github.com/parazeeknova/tomato.git
 cd tomato
@@ -67,7 +67,7 @@ cd tomato
 direnv allow                 # optional: loads flake.nix nightly Rust, wild/mold linker, sccache, just
 ```
 
-### 2. Run Locally (Single Command)
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 2. Run Locally (Single Command)
 ```bash
 # Auto-starts PostgreSQL 19 + Redis 8.6 if needed, runs embedded SQLx migrations,
 # and boots tomato_server with colored dev logs + runtime metrics snapshots
@@ -78,7 +78,7 @@ just dev_stack
 ```
 Standalone helper recipes remain available: `just dev_up`, `just dev_down`, `just dev_logs`, `just migrate`, `just sqlx_prepare`.
 
-### 3. Environment Configuration (`.env.example`)
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 3. Environment Configuration (`.env.example`)
 Tomato Live loads configuration in strict precedence order:
 **process env** > **`.env`** (gitignored overrides, copied from [`.env.example`](.env.example)) > **`.env.development`** (safe committed defaults) > **typed defaults** in [`src/config.rs`](src/config.rs).
 
@@ -106,11 +106,11 @@ cp .env.example .env   # optional — only needed for LLM_API_KEY, OTel, or port
 
 ---
 
-## Test Logins & Evaluation Quickstart
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Test Logins & Evaluation Quickstart
 
 There is a single least-privilege demo customer login for the dashboard AI Support Chat (`demo@tomato.live` / `tomato-demo-2026` via `POST /api/auth/login`, enabled when `DEMO_LOGIN_ENABLED=true` — defaults to `ENABLE_EVAL_HOOKS`). For full multi-role testing (`rider`, `restaurant`, `customer`), signed HS256 JWTs are minted on demand via **`POST /api/eval/actors`**.
 
-### 1. Mint Test Actors & JWTs
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 1. Mint Test Actors & JWTs
 ```bash
 BASE="https://tomatoapi.przknv.cc"
 
@@ -133,7 +133,7 @@ Response shape:
 }
 ```
 
-### 2. Create Order (Idempotent), Sign Payment Webhook & Ask AI Support
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> 2. Create Order (Idempotent), Sign Payment Webhook & Ask AI Support
 ```bash
 # Create order (requires customer JWT + Idempotency-Key)
 ORDER_JSON=$(curl -sS -X POST "$BASE/api/orders" \
@@ -160,7 +160,7 @@ curl -sS -X POST "$BASE/api/support/ask" \
   -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order?\"}" | jq .
 ```
 
-### Required Contracts & SSE Shape
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Required Contracts & SSE Shape
 - **`GET /api/riders/{id}/offers`**: returns `{"offers": [{"offer_id", "order_id"}]}` (strictly `PENDING` and `expires_at > NOW()`).
 - **`POST /api/payments/webhook`**: verifies `X-Signature: t=<unix_sec>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` over raw bytes with `±300s` replay window.
 - **Order responses**: always include top-level `id`, `status`, and `total`.
@@ -169,7 +169,7 @@ curl -sS -X POST "$BASE/api/support/ask" \
 
 ---
 
-## API Overview
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> API Overview
 
 | Method & Path | Auth / Role | Purpose |
 |---|---|---|
@@ -194,7 +194,7 @@ curl -sS -X POST "$BASE/api/support/ask" \
 
 ---
 
-## Verification & Load Testing
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Verification & Load Testing
 
 ```bash
 # Format, strict Clippy (--all-features), unit + Testcontainers integration tests
@@ -212,7 +212,7 @@ just sim --base-url https://tomatoapi.przknv.cc --riders 100 --orders 300 --dura
 cargo run --release --bin load_bench -- --base-url https://tomatoapi.przknv.cc --vus 100 --duration-secs 20 --ramp-secs 5 --p95-ms 800 --max-error-rate 0.01
 ```
 
-### Live Load-Test Results (`https://tomatoapi.przknv.cc`)
+### <img src=".github/assets/tomato_icon.svg" width="13" height="13" align="absmiddle" alt=""> Live Load-Test Results (`https://tomatoapi.przknv.cc`)
 
 <p align="center">
   <img src=".github/assets/tomato_table_live_load.svg" alt="Tomato Live Production Load-Test Results — k6, simulate, and load_bench against https://tomatoapi.przknv.cc with 0 errors" width="100%">
@@ -220,7 +220,7 @@ cargo run --release --bin load_bench -- --base-url https://tomatoapi.przknv.cc -
 
 ---
 
-## Benchmarks (10K Local Stress Run)
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Benchmarks (10K Local Stress Run)
 
 Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `simulate` `5.5M`, `load_bench` `5.4M`) against `postgres:19-alpine` and `redis:8.6-alpine` on a `4`-vCPU host across **20 waves × 500 orders** (`150` riders/wave, **`10,000` orders total**, **`255,750` HTTP requests**, `drop_rate=0.05`, `offer_timeout_ms=1500`) plus an isolated **100-VU `load_bench`** ramp run.
 
@@ -250,7 +250,7 @@ Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `si
 
 ---
 
-## AI Support (Feature M7)
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> AI Support (Feature M7)
 - **Model:** **Meta Muse Ember 1.1** (`muse-ember-1.1`) via OpenAI-compatible `POST https://api.meta.ai/v1/chat/completions`.
 - **Grounding:** Enforces calling all 3 read-only tools (`get_order_state`, `get_live_tracking`, `get_dispatch_telemetry`) before emitting an answer. Output is paired with a deterministic ops `delay_reason` classifier and logged to `support_classifications`.
 - **Reliability:** Bounded by a `15s` per-call timeout and `20s` total budget (`src/support/mod.rs`); falls back to a deterministic renderer when `LLM_API_KEY` is unset or upstream times out, so statuses are never invented.
@@ -258,7 +258,7 @@ Measured on `--release` binaries (`tomato_server` `10M` with **`mimalloc`**, `si
 
 ---
 
-## Documentation
+## <img src=".github/assets/tomato_icon.svg" width="16" height="16" align="absmiddle" alt=""> Documentation
 
 | Document | Purpose |
 |---|---|
