@@ -94,8 +94,9 @@ const fn is_trusted_proxy(ip: std::net::IpAddr) -> bool {
 }
 
 /// Extracts the client IP behind a trusted proxy, preferring Cloudflare's `CF-Connecting-IP`
-/// (which Cloudflare overwrites on ingress) and falling back to the rightmost valid IP in
-/// `X-Forwarded-For` to resist leftmost-header spoofing.
+/// (which Cloudflare overwrites on ingress; origin should only accept traffic via Cloudflare/proxy)
+/// and falling back to the rightmost valid IP in `X-Forwarded-For` to resist leftmost-header
+/// spoofing.
 fn extract_forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<std::net::IpAddr> {
     if let Some(cf_ip) = headers
         .get("cf-connecting-ip")

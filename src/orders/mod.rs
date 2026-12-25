@@ -587,18 +587,27 @@ async fn update_order_status(
         "order status updated"
     );
 
+    // Run post-commit effects in a spawned task so an HTTP timeout or client disconnect cannot
+    // cancel dispatch enqueue, rider release, or tracking publication after DB commit.
     let dispatch_event_id = enqueue_dispatch.then_some(event_id);
-    apply_post_commit_effects(
-        &state.db,
-        &state.redis,
-        &order,
-        release_rider,
-        dispatch_event_id,
-    )
-    .await;
-    if release_rider {
-        state.dispatch_wake.notify_one();
-    }
+    let db = state.db.clone();
+    let redis = state.redis.clone();
+    let wake = state.dispatch_wake.clone();
+    let order_for_task = order.clone();
+    let post_commit = tokio::spawn(async move {
+        apply_post_commit_effects(
+            &db,
+            &redis,
+            &order_for_task,
+            release_rider,
+            dispatch_event_id,
+        )
+        .await;
+        if release_rider {
+            wake.notify_one();
+        }
+    });
+    let _ = post_commit.await;
 
     Ok(Json(order))
 }

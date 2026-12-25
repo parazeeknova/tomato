@@ -403,25 +403,31 @@ async fn accept_offer(
 
     tx.commit().await?;
 
-    // Post-commit Redis updates (active order set + remove timeout + Pub/Sub).
-    // Any missed SADD is automatically repaired by reconcile_active_rider_sets in the reconciler.
-    let mut conn = state.redis.clone();
-    let mut pipe = redis::pipe();
-    pipe.cmd("SADD")
-        .arg(format!("rider:active_orders:{rider_id}"))
-        .arg(order_id.to_string())
-        .ignore();
-    pipe.cmd("ZREM")
-        .arg(DISPATCH_TIMEOUTS_KEY)
-        .arg(offer_id.to_string())
-        .ignore();
-    if let Err(err) = pipe.query_async::<()>(&mut conn).await {
-        tracing::warn!(order_id = %order_id, rider_id = %rider_id, error = %err, "failed to update Redis post-accept; reconciler will repair membership");
-        state.dispatch_wake.notify_one();
-    }
-
     let order_resp = updated_order.into_response()?;
-    publish_tracking_event(&state.redis, &order_resp).await;
+
+    // Post-commit Redis updates (active order set + remove timeout + Pub/Sub).
+    // Spawned so cancellation by the HTTP timeout or client disconnect cannot drop the
+    // follow-up work; awaiting the handle preserves immediate visibility on normal requests.
+    let mut conn = state.redis.clone();
+    let wake = state.dispatch_wake.clone();
+    let order_for_task = order_resp.clone();
+    let post_commit = tokio::spawn(async move {
+        let mut pipe = redis::pipe();
+        pipe.cmd("SADD")
+            .arg(format!("rider:active_orders:{rider_id}"))
+            .arg(order_id.to_string())
+            .ignore();
+        pipe.cmd("ZREM")
+            .arg(DISPATCH_TIMEOUTS_KEY)
+            .arg(offer_id.to_string())
+            .ignore();
+        if let Err(err) = pipe.query_async::<()>(&mut conn).await {
+            tracing::warn!(order_id = %order_id, rider_id = %rider_id, error = %err, "failed to update Redis post-accept; reconciler will repair membership");
+            wake.notify_one();
+        }
+        publish_tracking_event(&conn, &order_for_task).await;
+    });
+    let _ = post_commit.await;
 
     tracing::info!(
         offer_id = %offer_id,
