@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato Live — Operations Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/dashboard.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/dashboard.js" defer></script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" width="24" height="24" shape-rendering="crispEdges" role="img" aria-label="tomato">
+          <rect x="5" y="0" width="2" height="1" fill="#2d6a4f"/>
+          <rect x="2" y="1" width="2" height="1" fill="#2d6a4f"/>
+          <rect x="5" y="1" width="2" height="1" fill="#52b788"/>
+          <rect x="8" y="1" width="2" height="1" fill="#2d6a4f"/>
+          <rect x="2" y="2" width="1" height="1" fill="#2d6a4f"/>
+          <rect x="3" y="2" width="2" height="1" fill="#52b788"/>
+          <rect x="5" y="2" width="2" height="1" fill="#2d6a4f"/>
+          <rect x="7" y="2" width="2" height="1" fill="#52b788"/>
+          <rect x="9" y="2" width="1" height="1" fill="#2d6a4f"/>
+          <rect x="2" y="3" width="8" height="1" fill="#2b1d1e"/>
+          <rect x="1" y="4" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="2" y="4" width="1" height="1" fill="#e63946"/>
+          <rect x="3" y="4" width="2" height="1" fill="#ff7b86"/>
+          <rect x="5" y="4" width="5" height="1" fill="#e63946"/>
+          <rect x="10" y="4" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="0" y="5" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="1" y="5" width="1" height="1" fill="#e63946"/>
+          <rect x="2" y="5" width="1" height="1" fill="#ff7b86"/>
+          <rect x="3" y="5" width="7" height="1" fill="#e63946"/>
+          <rect x="10" y="5" width="1" height="1" fill="#b51d2a"/>
+          <rect x="11" y="5" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="0" y="6" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="1" y="6" width="9" height="1" fill="#e63946"/>
+          <rect x="10" y="6" width="1" height="1" fill="#b51d2a"/>
+          <rect x="11" y="6" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="0" y="7" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="1" y="7" width="9" height="1" fill="#e63946"/>
+          <rect x="10" y="7" width="1" height="1" fill="#b51d2a"/>
+          <rect x="11" y="7" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="1" y="8" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="2" y="8" width="7" height="1" fill="#e63946"/>
+          <rect x="9" y="8" width="1" height="1" fill="#b51d2a"/>
+          <rect x="10" y="8" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="1" y="9" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="2" y="9" width="1" height="1" fill="#b51d2a"/>
+          <rect x="3" y="9" width="5" height="1" fill="#e63946"/>
+          <rect x="8" y="9" width="2" height="1" fill="#b51d2a"/>
+          <rect x="10" y="9" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="2" y="10" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="3" y="10" width="6" height="1" fill="#b51d2a"/>
+          <rect x="9" y="10" width="1" height="1" fill="#2b1d1e"/>
+          <rect x="3" y="11" width="6" height="1" fill="#2b1d1e"/>
+        </svg>
+        <div>
+          <div class="brand-title">Tomato Live</div>
+          <div class="brand-sub">v{{ version }} · {{ app_env }} · {{ llm_model }}</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <a href="/docs">OpenAPI /docs</a>
+        <a href="/openapi.json">openapi.json</a>
+        <a href="/health">Health</a>
+        <a href="/metrics">Prometheus</a>
+        <a href="/api/dispatch/surge">Surge</a>
+        <button id="toggle-pause" class="btn" type="button">Pause</button>
+      </nav>
+    </header>
+
+    <div
+      id="stats-region"
+      hx-get="/dashboard/stats"
+      hx-trigger="every 2s"
+      hx-swap="innerHTML"
+    >
+      {{ stats_html|safe }}
+    </div>
+
+    <div class="panel" style="margin-top: 14px;">
+      <div class="panel-hdr">
+        <span>Live Server Logs (ring buffer · last 200)</span>
+        <div class="controls">
+          <button class="btn active" type="button" data-level="ALL">ALL</button>
+          <button class="btn" type="button" data-level="INFO">INFO</button>
+          <button class="btn" type="button" data-level="WARN">WARN</button>
+          <button class="btn" type="button" data-level="ERROR">ERROR</button>
+        </div>
+      </div>
+      <div
+        id="logs-region"
+        class="logs-box"
+        hx-get="/dashboard/logs?level=ALL"
+        hx-trigger="every 2s"
+        hx-swap="innerHTML"
+      >
+        {{ logs_html|safe }}
+      </div>
+    </div>
+
+    <footer class="foot">
+      <span>Axum 0.8 · Askama · htmx 2 · mimalloc · PostgreSQL 19 · Redis 8.6</span>
+      <span><a href="https://github.com/parazeeknova/tomato" rel="noopener noreferrer">github.com/parazeeknova/tomato</a></span>
+    </footer>
+  </div>
+</body>
+</html>

@@ -12,6 +12,8 @@ publish = false
 
 [workspace.dependencies]
 # Core async runtime & HTTP / OpenAPI
+# Axum / HTML templates
+askama = "0.16.1"
 axum = { version = "0.8.9", features = ["macros"] }
 tokio = { version = "1.55.0", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
@@ -182,6 +184,7 @@ otel = [
 ]
 
 [dependencies]
+askama.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true

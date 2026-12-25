@@ -63,13 +63,17 @@ return {1, remaining, 0}
 pub fn is_exempt_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/api/eval/actors"
+        "/" | "/favicon.ico"
+            | "/api/eval/actors"
             | "/api/payments/webhook"
             | "/health"
             | "/docs"
             | "/openapi.json"
             | "/metrics"
+            | "/dashboard/stats"
+            | "/dashboard/logs"
     ) || path.starts_with("/docs/")
+        || path.starts_with("/static/")
 }
 
 /// Returns the `(bucket, limit_per_min)` tuple for a request method and path.
@@ -251,6 +255,11 @@ mod tests {
     fn exempt_paths_and_buckets_match_spec() {
         for path in [
             "/",
+            "/favicon.ico",
+            "/dashboard/stats",
+            "/dashboard/logs",
+            "/static/dashboard.css",
+            "/static/htmx.js",
             "/api/eval/actors",
             "/api/payments/webhook",
             "/health",

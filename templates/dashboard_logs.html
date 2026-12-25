@@ -1,0 +1,12 @@
+{% if logs.is_empty() %}
+  <div class="empty">No matching log events in ring buffer yet.</div>
+{% else %}
+  {% for entry in logs %}
+    <div class="log-row">
+      <span class="log-ts">{{ entry.timestamp }}</span>
+      <span class="pill pill-{{ entry.level }}">{{ entry.level }}</span>
+      <span class="log-target" title="{{ entry.target }}">{{ entry.target }}</span>
+      <span class="log-msg">{{ entry.message }}{% if !entry.fields.is_empty() %}<span class="log-fields">{{ entry.fields }}</span>{% endif %}</span>
+    </div>
+  {% endfor %}
+{% endif %}

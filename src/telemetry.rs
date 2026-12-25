@@ -1,22 +1,163 @@
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::Next;
 use axum::response::Response;
+use chrono::Utc;
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::FmtSpan;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::{AppConfig, LogFormat};
 
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+/// Maximum number of recent structured log entries retained in memory for the live dashboard.
+const LOG_RING_CAPACITY: usize = 200;
+
+/// Monotonic sequence ID assigned to each captured log entry.
+static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// In-memory ring buffer storing recent sanitized log entries (zero DB/Redis writes).
+static LOG_RING: OnceLock<Mutex<VecDeque<LogEntry>>> = OnceLock::new();
+
+/// Sanitized log entry displayed on the live dashboard.
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// UTC timestamp formatted as `HH:MM:SS.mmm`.
+    pub timestamp: String,
+    /// Level string (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`).
+    pub level: &'static str,
+    /// Tracing target module.
+    pub target: String,
+    /// Primary log message.
+    pub message: String,
+    /// Compact redacted key=value fields string.
+    pub fields: String,
+}
+
+fn log_ring() -> &'static Mutex<VecDeque<LogEntry>> {
+    LOG_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)))
+}
+
+fn is_sensitive_field(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("authorization")
+        || lower.contains("signature")
+        || lower.contains("api_key")
+}
+
+#[derive(Default)]
+struct LogFieldVisitor {
+    message: String,
+    fields: Vec<String>,
+}
+
+impl LogFieldVisitor {
+    fn push_kv(&mut self, field: &Field, raw: &str) {
+        let name = field.name();
+        if name == "message" {
+            self.message = raw.chars().take(200).collect();
+            return;
+        }
+        let val = if is_sensitive_field(name) {
+            "[REDACTED]".to_owned()
+        } else {
+            raw.replace(['\r', '\n'], " ").chars().take(120).collect()
+        };
+        if self.fields.len() < 8 {
+            self.fields.push(format!("{name}={val}"));
+        }
+    }
+}
+
+impl Visit for LogFieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.push_kv(field, &format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.push_kv(field, value);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.push_kv(field, &value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.push_kv(field, &value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.push_kv(field, &value.to_string());
+    }
+}
+
+struct RingBufferLayer;
+
+impl<S: Subscriber> tracing_subscriber::Layer<S> for RingBufferLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        let level = match *meta.level() {
+            tracing::Level::ERROR => "ERROR",
+            tracing::Level::WARN => "WARN",
+            tracing::Level::INFO => "INFO",
+            tracing::Level::DEBUG => "DEBUG",
+            tracing::Level::TRACE => "TRACE",
+        };
+        let mut visitor = LogFieldVisitor::default();
+        event.record(&mut visitor);
+        let entry = LogEntry {
+            seq: LOG_SEQ.fetch_add(1, Ordering::Relaxed),
+            timestamp: Utc::now().format("%H:%M:%S%.3f").to_string(),
+            level,
+            target: meta.target().to_owned(),
+            message: visitor.message,
+            fields: visitor.fields.join(" "),
+        };
+        if let Ok(mut ring) = log_ring().lock() {
+            if ring.len() >= LOG_RING_CAPACITY {
+                let _ = ring.pop_front();
+            }
+            ring.push_back(entry);
+        }
+    }
+}
+
+/// Returns recent sanitized log entries (newest first), optionally filtered by level.
+#[must_use]
+pub fn recent_logs(level_filter: Option<&str>, limit: usize) -> Vec<LogEntry> {
+    let filter_upper = level_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+        .map(str::to_ascii_uppercase);
+    let Ok(ring) = log_ring().lock() else {
+        return Vec::new();
+    };
+    ring.iter()
+        .rev()
+        .filter(|entry| filter_upper.as_deref().is_none_or(|lvl| entry.level == lvl))
+        .take(limit.min(LOG_RING_CAPACITY))
+        .cloned()
+        .collect()
+}
 
 /// Guard holding active OpenTelemetry providers so buffered telemetry flushes on shutdown.
 #[derive(Debug, Default)]
@@ -175,7 +316,9 @@ pub fn init_telemetry(config: &AppConfig) -> TelemetryGuard {
         );
     }
 
-    let base = tracing_subscriber::registry().with(filter);
+    let base = tracing_subscriber::registry()
+        .with(filter)
+        .with(RingBufferLayer);
 
     match config.log_format {
         LogFormat::Pretty => {
@@ -261,8 +404,12 @@ pub async fn track_http_metrics(req: Request, next: Next) -> Response {
     )
     .record(latency_secs);
 
-    // Avoid spamming INFO access logs on high-frequency probe/scrape endpoints.
-    let is_quiet_probe = matches!(log_path.as_str(), "/metrics" | "/health") && status < 400;
+    // Avoid spamming INFO access logs on high-frequency probe/scrape/dashboard poll endpoints.
+    let is_quiet_probe = (matches!(
+        log_path.as_str(),
+        "/metrics" | "/health" | "/favicon.ico" | "/dashboard/stats" | "/dashboard/logs"
+    ) || log_path.starts_with("/static/"))
+        && status < 400;
     if !is_quiet_probe {
         if status >= 500 {
             tracing::error!(

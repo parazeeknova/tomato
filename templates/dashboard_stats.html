@@ -1,0 +1,80 @@
+<div id="stats-telemetry" data-rps="{{ rps }}" data-avg-ms="{{ avg_ms }}" hidden></div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="kpi-label">Throughput</div>
+    <div class="kpi-val red">{{ rps }} <span style="font-size:12px;font-weight:500;color:var(--muted)">req/s</span></div>
+    <div class="kpi-sub">{{ total_reqs }} total · {{ in_flight }} in-flight</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Avg Server Latency</div>
+    <div class="kpi-val green">{{ avg_ms }} <span style="font-size:12px;font-weight:500;color:var(--muted)">ms</span></div>
+    <div class="kpi-sub">excluding network RTT</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Resources (mimalloc)</div>
+    <div class="kpi-val">{{ rss_mb }} <span style="font-size:12px;font-weight:500;color:var(--muted)">MB</span></div>
+    <div class="kpi-sub">CPU {{ cpu_pct }}% · uptime {{ uptime_label }}</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Errors / Blocked</div>
+    <div class="kpi-val {% if errors_5xx > 0 %}red{% endif %}">{{ errors_5xx }} <span style="font-size:12px;font-weight:500;color:var(--muted)">5xx</span></div>
+    <div class="kpi-sub">{{ rate_limited }} 429 · {{ blocked_probes }} blocked</div>
+  </div>
+</section>
+
+<section class="grid-2">
+  <div class="panel">
+    <div class="panel-hdr">
+      <span>Live Traffic &amp; Latency</span>
+      <span>2s poll · 60s window</span>
+    </div>
+    <div class="panel-body chart-wrap">
+      <div>
+        <div class="chart-meta"><span>Throughput (req/s)</span><span id="spark-rps-meta">now {{ rps }} req/s</span></div>
+        <svg id="spark-rps" class="spark" viewBox="0 0 600 130" preserveAspectRatio="none"></svg>
+      </div>
+      <div>
+        <div class="chart-meta"><span>Avg Server Latency (ms)</span><span id="spark-lat-meta">now {{ avg_ms }} ms</span></div>
+        <svg id="spark-lat" class="spark" viewBox="0 0 600 130" preserveAspectRatio="none"></svg>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-hdr">
+      <span>Endpoint Latency vs README Benchmark</span>
+      <span>ms · log10 bar</span>
+    </div>
+    {% if endpoints.is_empty() %}
+      <div class="empty">No API traffic recorded yet. Hit /api/dispatch/surge or /docs to populate live benchmarks.</div>
+    {% else %}
+      <table class="tbl">
+        <thead>
+          <tr>
+            <th>Endpoint</th>
+            <th class="num">Count</th>
+            <th class="num">Live Avg</th>
+            <th class="num">README</th>
+            <th>Scale</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ep in endpoints %}
+            <tr>
+              <td class="ep-path">{{ ep.method }} {{ ep.path }}</td>
+              <td class="num">{{ ep.count }}</td>
+              <td class="num">{{ ep.avg_ms }} ms</td>
+              <td class="num" style="color:var(--muted)">{{ ep.readme_avg }}</td>
+              <td>
+                <span class="bar-track">
+                  <span class="bar-fill {% if ep.is_fast %}fast{% endif %}" style="width: {{ ep.bar_pct }}%;"></span>
+                </span>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+  </div>
+</section>

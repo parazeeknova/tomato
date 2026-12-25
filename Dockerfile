@@ -8,6 +8,9 @@ WORKDIR /app
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY templates ./templates
+COPY static ./static
+COPY .github/assets/tomato_icon.svg ./.github/assets/tomato_icon.svg
 COPY tools ./tools
 RUN cargo chef prepare --recipe-path recipe.json
 
@@ -24,6 +27,9 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
+COPY templates ./templates
+COPY static ./static
+COPY .github/assets/tomato_icon.svg ./.github/assets/tomato_icon.svg
 COPY migrations ./migrations
 COPY tools ./tools
 # Uncomment once `.sqlx/` is generated via `just sqlx_prepare`:

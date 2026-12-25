@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod dashboard;
 pub mod dispatch;
 pub mod error;
 pub mod eval;
@@ -213,26 +214,59 @@ async fn health(
     ))
 }
 
-/// Lightweight root metadata response so probes hitting `/` do not log 404 warnings.
-#[derive(Debug, Clone, Serialize)]
-struct RootInfo {
-    service: &'static str,
-    version: &'static str,
-    status: &'static str,
-    health: &'static str,
-    docs: &'static str,
-    metrics: &'static str,
+/// Explicit allowlist of paths served by Tomato Live.
+///
+/// Any path outside this list (for example `/.vscode/sftp.json`, `/info.php`, `/@vite/env`,
+/// `/actuator/env`) is rejected immediately before Redis rate limiting, Prometheus path labeling,
+/// or INFO/WARN access logging.
+#[must_use]
+pub fn is_allowed_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/health"
+            | "/metrics"
+            | "/docs"
+            | "/openapi.json"
+            | "/favicon.ico"
+            | "/dashboard/stats"
+            | "/dashboard/logs"
+            | "/static/dashboard.css"
+            | "/static/dashboard.js"
+            | "/static/htmx.js"
+            | "/api/auth/me"
+            | "/api/eval/actors"
+            | "/api/orders"
+            | "/api/payments/webhook"
+            | "/api/dispatch/surge"
+            | "/api/support/ask"
+    ) || path.starts_with("/docs/")
+        || path.starts_with("/api/orders/")
+        || path.starts_with("/api/riders/")
 }
 
-async fn root_info() -> Json<RootInfo> {
-    Json(RootInfo {
-        service: "tomato-live",
-        version: env!("CARGO_PKG_VERSION"),
-        status: "ok",
-        health: "/health",
-        docs: "/docs",
-        metrics: "/metrics",
-    })
+/// Immediately rejects unknown scanner/probe paths with a standard `404` envelope without
+/// hitting Redis, bloating Prometheus labels, or spamming access logs.
+async fn route_allowlist(req: Request, next: Next) -> Response {
+    if !is_allowed_path(req.uri().path()) {
+        metrics::counter!("blocked_scanner_probes_total").increment(1);
+        tracing::trace!(
+            method = %req.method(),
+            path = %req.uri().path().chars().take(64).collect::<String>(),
+            "blocked unknown route probe"
+        );
+        return (
+            StatusCode::NOT_FOUND,
+            Json(error::ErrorEnvelope {
+                error: error::ErrorBody {
+                    code: "NOT_FOUND".to_owned(),
+                    message: "Route not found".to_owned(),
+                    details: serde_json::json!({}),
+                },
+            }),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Applies baseline security response headers to every HTTP response.
@@ -308,7 +342,7 @@ pub fn build_router(state: AppState) -> Router {
     let openapi_json = api.clone();
 
     router
-        .route("/", axum::routing::get(root_info))
+        .merge(dashboard::router())
         .route("/metrics", axum::routing::get(metrics_endpoint))
         .route(
             "/openapi.json",
@@ -340,9 +374,58 @@ pub fn build_router(state: AppState) -> Router {
             header::AUTHORIZATION,
             HeaderName::from_static("x-signature"),
         ]))
+        .layer(from_fn(route_allowlist))
         .layer(from_fn(security_headers))
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_permits_app_routes_and_blocks_scanners() {
+        for allowed in [
+            "/",
+            "/health",
+            "/docs",
+            "/docs/scalar",
+            "/openapi.json",
+            "/metrics",
+            "/favicon.ico",
+            "/dashboard/stats",
+            "/dashboard/logs",
+            "/static/dashboard.css",
+            "/static/dashboard.js",
+            "/static/htmx.js",
+            "/api/auth/me",
+            "/api/eval/actors",
+            "/api/orders",
+            "/api/orders/123/status",
+            "/api/riders/123/offers",
+            "/api/payments/webhook",
+            "/api/dispatch/surge",
+            "/api/support/ask",
+        ] {
+            assert!(is_allowed_path(allowed), "expected allowed: {allowed}");
+        }
+
+        for blocked in [
+            "/.vscode/sftp.json",
+            "/info.php",
+            "/@vite/env",
+            "/actuator/env",
+            "/config.json",
+            "/telescope/requests",
+            "/trace.axd",
+            "/debug/default/view",
+            "/robots.txt",
+            "/wp-admin/login.php",
+        ] {
+            assert!(!is_allowed_path(blocked), "expected blocked: {blocked}");
+        }
+    }
 }
